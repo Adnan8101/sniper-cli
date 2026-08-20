@@ -82,22 +82,32 @@ function userAgent() {
 }
 
 function buildHeaders() {
+    // Deliberately minimal -- these four are the only headers every single
+    // request needs (auth/login, mfa/finish, the vanity claim, everything).
+    // Endpoint-specific headers (Origin, Referer, Accept*, X-Context-Properties,
+    // X-Debug-Options, ...) belong on the request that actually needs them, not
+    // here -- broadcasting them to every endpoint is unnecessary noise and, for
+    // auth/login and mfa/finish specifically, sends a Referer/header set that
+    // does not match what a real client would send to those endpoints.
     return {
         'user-agent': userAgent(),
         'authorization': config.discordToken,
         'content-type': 'application/json',
-        // Deliberately `identity`. Node's http2 does not transparently
-        // decompress, so advertising gzip/br risks receiving a body we cannot
-        // parse -- which would misread a successful claim as a failure. It also
-        // saves Discord the compression work on the response.
+        // Node's http2 does not transparently decompress, so advertising
+        // gzip/br on the claim path risks receiving a body we cannot parse --
+        // which would misread a successful claim as a failure.
         'accept-encoding': 'identity',
+        'x-super-properties': superProperties()
+    };
+}
+
+/** Headers specific to the actual browser-facing endpoints (claim, login, mfa). */
+export function pageHeaders(path) {
+    return {
         'accept': '*/*',
         'accept-language': 'en-US,en;q=0.9',
         'origin': 'https://' + config.discordHost,
-        'referer': 'https://' + config.discordHost + '/channels/@me',
-        'x-discord-locale': 'en-US',
-        'x-debug-options': 'bugReporterEnabled',
-        'x-super-properties': superProperties()
+        'referer': 'https://' + config.discordHost + path
     };
 }
 

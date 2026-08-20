@@ -13,7 +13,7 @@
  */
 import http2 from 'node:http2';
 import { pool } from './h2pool.mjs';
-import config, { headers as staticHeaders, vanityPath } from './config.mjs';
+import config, { headers as staticHeaders, vanityPath, pageHeaders } from './config.mjs';
 import { log, colors as C } from './logger.mjs';
 import { getMfaToken, onMfaTokenChange, solveMfa } from './mfa.mjs';
 import { notifyWebhook } from './webhook.mjs';
@@ -40,12 +40,13 @@ export function prepare(vanity, guildId) {
     const gid = guildId || config.guildId;
     const mfa = getMfaToken();
 
-    const h = Object.assign({}, staticHeaders, {
+    const h = Object.assign({}, staticHeaders, pageHeaders('/channels/@me'), {
         [HTTP2_HEADER_METHOD]: 'PATCH',
         [HTTP2_HEADER_PATH]: vanityPath(gid),
         [HTTP2_HEADER_AUTHORITY]: config.discordHost,
         [HTTP2_HEADER_SCHEME]: 'https',
-        'x-context-properties': 'eyJsb2NhdGlvbiI6IlNlcnZlciBTZXR0aW5ncyJ9'
+        'x-context-properties': 'eyJsb2NhdGlvbiI6IlNlcnZlciBTZXR0aW5ncyJ9',
+        'x-debug-options': 'bugReporterEnabled'
     });
     // Only send the MFA header when we actually hold a token. Sending an empty
     // value is strictly worse than omitting the header: it still forces

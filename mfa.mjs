@@ -7,7 +7,7 @@
  * two extra round trips, so the token is solved ahead of time and kept warm;
  * the hot path should never have to pay for it.
  */
-import config, { vanityPath, rebuildHeaders } from './config.mjs';
+import config, { vanityPath, rebuildHeaders, pageHeaders } from './config.mjs';
 import { pool } from './h2pool.mjs';
 import { log, colors as C } from './logger.mjs';
 import { recordEvent } from './store.mjs';
@@ -71,8 +71,8 @@ async function authenticateWithPassword() {
     try {
         log.info('No token configured; logging in with email/password');
         const res = await pool.request('POST', '/api/' + config.apiVersion + '/auth/login', {
-            authorization: '',
-            referer: 'https://' + config.discordHost + '/login'
+            ...pageHeaders('/login'),
+            authorization: ''
         }, JSON.stringify({
             login: config.email,
             password: config.password,
@@ -121,14 +121,13 @@ export async function solveMfa(ticket, methods = []) {
     savedTicket = ticket;
     const payload = buildMfaPayload(methods);
     if (!payload) {
-        log.error('No usable MFA credential configured (need a password in .env). Methods offered: ' +
+        log.error('No usable MFA credential configured (need "password" set in config.json). Methods offered: ' +
             JSON.stringify(methods));
         return null;
     }
     try {
-        const res = await pool.request('POST', '/api/' + config.apiVersion + '/mfa/finish', {
-            referer: 'https://' + config.discordHost + '/login'
-        }, JSON.stringify({ ticket, ...payload }));
+        const res = await pool.request('POST', '/api/' + config.apiVersion + '/mfa/finish',
+            pageHeaders('/login'), JSON.stringify({ ticket, ...payload }));
 
         const data = parse(res.body);
         if (!data) {

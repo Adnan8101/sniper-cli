@@ -14,7 +14,7 @@ import tls from 'node:tls';
 import http2 from 'node:http2';
 import dns from 'node:dns/promises';
 import { log, colors as C } from './logger.mjs';
-import config, { headers as staticHeaders } from './config.mjs';
+import config, { headers as staticHeaders, pageHeaders } from './config.mjs';
 
 const {
     HTTP2_HEADER_METHOD,
@@ -144,12 +144,15 @@ class Conn {
      */
     warmHpack() {
         try {
-            const req = this.session.request(Object.assign({}, staticHeaders, {
+            const warmHeaders = Object.assign({}, staticHeaders, pageHeaders('/channels/@me'), {
                 [HTTP2_HEADER_METHOD]: 'GET',
                 [HTTP2_HEADER_PATH]: '/api/' + config.apiVersion + '/users/@me',
                 [HTTP2_HEADER_AUTHORITY]: this.pool.host,
                 [HTTP2_HEADER_SCHEME]: 'https'
-            }));
+            });
+            const cookie = this.pool.cookieHeader();
+            if (cookie) warmHeaders.cookie = cookie;
+            const req = this.session.request(warmHeaders);
             req.on('response', (h) => {
                 if (h[':status'] === 401) {
                     log.warn('[pool#' + this.index + '] warm-up got 401 -- the Discord token looks invalid or expired');
@@ -239,6 +242,14 @@ export class H2Pool {
         this.conns = [];
         this.rr = 0;
         this.rateLimit = { remaining: null, resetAfter: null, bucket: null, globalUntil: 0 };
+        // Shared across every connection in the pool, mirroring the old single-
+        // session client's cookie jar. Discord's Cloudflare-fronted API relies on
+        // continuity cookies (fraud/session scoring, __dcfduid, etc.) across a
+        // request sequence such as login -> mfa probe -> mfa finish -> claim;
+        // losing them (or scattering the sequence across connections that each
+        // hold a different set) is a real behavioral regression versus a single
+        // persistent session, so the jar -- not any one connection -- owns them.
+        this.cookies = new Map();
         // Connecting is NOT a constructor side effect: importing this module
         // must stay free so tooling (bench, tests) can pull in the modules that
         // depend on it without opening sockets to Discord.
@@ -292,6 +303,21 @@ export class H2Pool {
         });
     }
 
+    absorbCookies(setCookie) {
+        if (!setCookie) return;
+        const list = Array.isArray(setCookie) ? setCookie : [setCookie];
+        for (const entry of list) {
+            const kv = entry.split(';')[0];
+            const i = kv.indexOf('=');
+            if (i > 0) this.cookies.set(kv.slice(0, i).trim(), kv.slice(i + 1));
+        }
+    }
+
+    cookieHeader() {
+        if (!this.cookies.size) return '';
+        return [...this.cookies].map(([k, v]) => k + '=' + v).join('; ');
+    }
+
     captureRateLimit(h) {
         if (!h) return;
         if (h['x-ratelimit-remaining'] !== undefined) {
@@ -321,7 +347,11 @@ export class H2Pool {
     dispatchOn(conn, prebuiltHeaders, body) {
         const t0 = now();
         let tHeaders = null;
-        const stream = conn.session.request(prebuiltHeaders, { endStream: false });
+        // Frozen prepared-claim headers (from claim.mjs) must not be mutated --
+        // clone before adding the cookie jar's current contents.
+        const cookie = this.cookieHeader();
+        const outHeaders = cookie ? Object.assign({}, prebuiltHeaders, { cookie }) : prebuiltHeaders;
+        const stream = conn.session.request(outHeaders, { endStream: false });
         if (body) stream.end(body); else stream.end();
 
         return new Promise((resolve, reject) => {
@@ -334,6 +364,7 @@ export class H2Pool {
                 status = h[':status'];
                 respHeaders = h;
                 this.captureRateLimit(h);
+                this.absorbCookies(h['set-cookie']);
             });
             stream.on('data', (c) => chunks.push(c));
             stream.on('end', () => {
