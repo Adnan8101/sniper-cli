@@ -1,6 +1,3 @@
-/**
- * Interactive control CLI.
- */
 import * as readline from 'node:readline/promises';
 import config, { redactedConfig } from './config.mjs';
 import { log, colors as C } from './logger.mjs';

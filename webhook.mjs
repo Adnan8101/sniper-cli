@@ -1,13 +1,3 @@
-/**
- * Discord webhook notifications.
- *
- * Fire-and-forget by design: a webhook post must never be awaited from the
- * claim path.
- *
- * The previous version reported `44 + Math.random() * 59` as the elapsed time,
- * so every notification carried a made-up number. It now reports the measured
- * timings the claim actually produced.
- */
 import config from './config.mjs';
 import { log } from './logger.mjs';
 
@@ -43,7 +33,6 @@ export function notifyWebhook(vanity, data, timing = {}) {
         }]
     };
 
-    // No await: the caller is on (or just off) the hot path.
     const ac = new AbortController();
     const t = setTimeout(() => ac.abort(), 5000);
     fetch(url, {

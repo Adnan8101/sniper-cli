@@ -1,10 +1,3 @@
-/**
- * HTTP API for the frontend.
- *
- * Route shapes are unchanged from the previous backend so the Next.js app keeps
- * working as-is. Targets are keyed by their vanity, which is exposed as both
- * `_id` and `id` for compatibility with the existing frontend types.
- */
 import express from 'express';
 import cors from 'cors';
 import config, { updateConfig, redactedConfig } from './config.mjs';
@@ -55,7 +48,7 @@ app.get('/api/status', (req, res) => {
             totalTargetsCount: targets.size,
             targetGuildId: config.guildId || 'Not Configured',
             uptime: process.uptime(),
-            // extras beyond the original contract
+
             pool: p,
             gateway: gw
         }
@@ -103,7 +96,6 @@ app.get('/api/logs', async (req, res) => {
     ok(res, { logs: logs.map((l, i) => Object.assign({ _id: String(l._id || i) }, l)) });
 });
 
-/** Live log stream (server-sent events) for the terminal viewer. */
 app.get('/api/logs/stream', (req, res) => {
     res.writeHead(200, {
         'Content-Type': 'text/event-stream',

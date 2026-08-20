@@ -1,15 +1,3 @@
-/**
- * Pool of pre-warmed HTTP/2 connections to Discord.
- *
- * Design goals, in order:
- *   1. At the instant a vanity drops, the bytes must already have somewhere to
- *      go -- no DNS, no TCP handshake, no TLS handshake, no `await`.
- *   2. The dispatch call itself must be synchronous. An `await` before the
- *      socket write yields to the microtask queue and lets other work run
- *      first; on the snipe path that is pure lost time.
- *   3. A single stalled socket must not cost us the claim, hence N connections
- *      and a salvo across several of them.
- */
 import tls from 'node:tls';
 import http2 from 'node:http2';
 import dns from 'node:dns/promises';
@@ -27,7 +15,6 @@ const NS_PER_MS = 1e6;
 const now = () => process.hrtime.bigint();
 const msSince = (t) => Number(now() - t) / NS_PER_MS;
 
-/** One managed HTTP/2 connection. */
 class Conn {
     constructor(pool, index, ip) {
         this.pool = pool;
@@ -35,18 +22,14 @@ class Conn {
         this.ip = ip;
         this.session = null;
         this.ready = false;
-        this.tlsTicket = null;      // reused so reconnects skip a full handshake
+        this.tlsTicket = null;
         this.pingTimer = null;
         this.reconnectTimer = null;
         this.backoff = 250;
-        this.rtt = null;            // last measured h2 PING round trip, ms
+        this.rtt = null;
         this.openedAt = null;
         this.destroyed = false;
-        // Failed reconnect attempts are logged with decreasing frequency so a
-        // persistently bad host (wrong hostname, DNS outage, no network) does
-        // not flood the terminal with an identical line every few hundred ms
-        // forever. The first few attempts log immediately; after that, only
-        // every 10th attempt logs, with a running count.
+
         this.failedAttempts = 0;
         this.connect();
     }
@@ -67,29 +50,23 @@ class Conn {
                     initialWindowSize: 1048576
                 },
                 maxSessionMemory: 32,
-                // Node forbids touching session.socket afterwards
-                // (ERR_HTTP2_NO_SOCKET_MANIPULATION), so socket tuning has to
-                // happen here, before http2 takes ownership of it.
+
                 createConnection: () => {
                     const socket = tls.connect({
-                        // Connect straight to a resolved A record so the hot
-                        // path never waits on a DNS lookup, but keep SNI and
-                        // cert validation pinned to the real hostname.
+
                         host: this.ip || host,
                         servername: host,
                         port: 443,
                         ALPNProtocols: ['h2'],
                         rejectUnauthorized: true,
-                        // TLS 1.3 is a 1-RTT handshake (0-RTT when resuming a
-                        // ticket), versus 2-RTT for TLS 1.2.
+
                         minVersion: 'TLSv1.3',
                         session: this.tlsTicket || undefined,
                         family: 4,
-                        // Happy Eyeballs races A/AAAA and can *add* latency
-                        // when we already know exactly which IP we want.
+
                         autoSelectFamily: false
                     });
-                    socket.setNoDelay(true);        // Nagle would add up to 40ms
+                    socket.setNoDelay(true);
                     socket.on('session', (s) => { this.tlsTicket = s; });
                     return socket;
                 }
@@ -112,7 +89,7 @@ class Conn {
                 ' up via ' + (this.ip || host) + ' in ' + msSince(t0).toFixed(1) + 'ms'
             );
             this.startPing();
-            this.warmHpack();
+
         });
 
         this.session.on('error', (err) => {
@@ -136,12 +113,6 @@ class Conn {
         });
     }
 
-    /**
-     * Prime the HPACK dynamic table. After one request carrying the exact
-     * header set we will reuse, subsequent HEADERS frames reference table
-     * indices instead of re-sending literal strings, so the fire-time frame
-     * drops to a handful of bytes on the wire.
-     */
     warmHpack() {
         try {
             const warmHeaders = Object.assign({}, staticHeaders, pageHeaders('/channels/@me'), {
@@ -159,17 +130,16 @@ class Conn {
                 }
             });
             req.on('error', () => {});
-            req.resume();   // drain; we do not care about the body
+            req.resume();
             req.end();
-        } catch { /* warm-up is best effort */ }
+        } catch {  }
     }
 
     startPing() {
         clearInterval(this.pingTimer);
         this.pingTimer = setInterval(() => {
             if (!this.session || this.session.destroyed || !this.ready) return;
-            // An unanswered PING is how we learn the path is dead *before* a
-            // vanity drops, rather than discovering it mid-claim.
+
             const sent = now();
             let answered = false;
             try {
@@ -194,11 +164,6 @@ class Conn {
         this.pingTimer.unref();
     }
 
-    /**
-     * Log a connection failure with decreasing frequency: every attempt for
-     * the first 3, then every 10th after that. Prevents an unreachable host
-     * from producing an endless identical warning every backoff cycle.
-     */
     logAttemptFailure(message) {
         this.failedAttempts++;
         const n = this.failedAttempts;
@@ -242,21 +207,12 @@ export class H2Pool {
         this.conns = [];
         this.rr = 0;
         this.rateLimit = { remaining: null, resetAfter: null, bucket: null, globalUntil: 0 };
-        // Shared across every connection in the pool, mirroring the old single-
-        // session client's cookie jar. Discord's Cloudflare-fronted API relies on
-        // continuity cookies (fraud/session scoring, __dcfduid, etc.) across a
-        // request sequence such as login -> mfa probe -> mfa finish -> claim;
-        // losing them (or scattering the sequence across connections that each
-        // hold a different set) is a real behavioral regression versus a single
-        // persistent session, so the jar -- not any one connection -- owns them.
+
         this.cookies = new Map();
-        // Connecting is NOT a constructor side effect: importing this module
-        // must stay free so tooling (bench, tests) can pull in the modules that
-        // depend on it without opening sockets to Discord.
+
         this.started = null;
     }
 
-    /** Idempotent. Call once at startup. */
     init() {
         if (!this.started) this.started = this.start();
         return this.started;
@@ -273,15 +229,13 @@ export class H2Pool {
 
         const size = Math.max(1, config.poolSize | 0);
         for (let i = 0; i < size; i++) {
-            // Spread connections across distinct edge IPs where available, so a
-            // single bad edge server cannot take the whole pool down.
+
             const ip = ips.length ? ips[i % ips.length] : null;
             this.conns.push(new Conn(this, i, ip));
         }
         await this.waitReady(10000);
     }
 
-    /** Connections currently usable, best (lowest measured RTT) first. */
     readyConns() {
         const out = [];
         for (const c of this.conns) {
@@ -336,19 +290,10 @@ export class H2Pool {
         }
     }
 
-    /**
-     * Dispatch a request on one connection. SYNCHRONOUS up to the socket write:
-     * the HEADERS + DATA + END_STREAM frames are queued in this same tick, and
-     * only then is a promise returned for the response.
-     *
-     * `prebuiltHeaders` is a frozen object created once per target, so nothing
-     * is allocated or spread here.
-     */
     dispatchOn(conn, prebuiltHeaders, body) {
         const t0 = now();
         let tHeaders = null;
-        // Frozen prepared-claim headers (from claim.mjs) must not be mutated --
-        // clone before adding the cookie jar's current contents.
+
         const cookie = this.cookieHeader();
         const outHeaders = cookie ? Object.assign({}, prebuiltHeaders, { cookie }) : prebuiltHeaders;
         const stream = conn.session.request(outHeaders, { endStream: false });
@@ -389,11 +334,6 @@ export class H2Pool {
         });
     }
 
-    /**
-     * Fire the same request down `count` connections at once. The caller
-     * settles on whichever answers first. Losing duplicates are still counted
-     * by Discord's rate limiter, so salvoSize is a deliberate tradeoff.
-     */
     salvo(prebuiltHeaders, body, count) {
         const n0 = count == null ? config.salvoSize : count;
         const conns = this.readyConns();
@@ -408,23 +348,6 @@ export class H2Pool {
             }
         }
         return { promises, conns: conns.slice(0, n) };
-    }
-
-    /** Convenience wrapper for non-hot-path calls (MFA, login, probes). */
-    async request(method, path, extraHeaders, body) {
-        await this.init();
-        if (!this.readyConns().length) await this.waitReady(6000);
-        const conns = this.readyConns();
-        if (!conns.length) throw new Error('No healthy HTTP/2 connection to Discord');
-
-        const h = Object.assign({}, staticHeaders, extraHeaders || {}, {
-            [HTTP2_HEADER_METHOD]: method,
-            [HTTP2_HEADER_PATH]: path,
-            [HTTP2_HEADER_AUTHORITY]: this.host,
-            [HTTP2_HEADER_SCHEME]: 'https'
-        });
-        const conn = conns[this.rr++ % conns.length];
-        return this.dispatchOn(conn, h, body || null);
     }
 
     status() {

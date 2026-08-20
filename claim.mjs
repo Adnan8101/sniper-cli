@@ -1,16 +1,3 @@
-/**
- * The claim (snipe) hot path.
- *
- * Everything that can be computed ahead of time IS computed ahead of time. At
- * fire time the only work performed is: pick connections, hand a frozen header
- * object and a pre-encoded body Buffer to nghttp2, flush. No JSON.stringify, no
- * object spread, no string building, no console.log, no `await`.
- *
- * `fireSync()` is deliberately not an `async function`. An async function body
- * would not begin executing its first statement until the current synchronous
- * work unwinds; here the socket write must happen inside the same tick as the
- * gateway frame that triggered it.
- */
 import http2 from 'node:http2';
 import { pool } from './h2pool.mjs';
 import config, { headers as staticHeaders, vanityPath, pageHeaders } from './config.mjs';
@@ -29,13 +16,8 @@ const {
 const NS_PER_MS = 1e6;
 const now = () => process.hrtime.bigint();
 
-/** vanity -> prepared request. Rebuilt when the MFA token or config changes. */
 const prepared = new Map();
 
-/**
- * Build and freeze everything needed to fire a claim for one vanity.
- * Called at target-registration time, never on the hot path.
- */
 export function prepare(vanity, guildId) {
     const gid = guildId || config.guildId;
     const mfa = getMfaToken();
@@ -48,18 +30,16 @@ export function prepare(vanity, guildId) {
         'x-context-properties': 'eyJsb2NhdGlvbiI6IlNlcnZlciBTZXR0aW5ncyJ9',
         'x-debug-options': 'bugReporterEnabled'
     });
-    // Only send the MFA header when we actually hold a token. Sending an empty
-    // value is strictly worse than omitting the header: it still forces
-    // Discord's sensitive-action middleware to attempt a token lookup.
+
     if (mfa) h['x-discord-mfa-authorization'] = mfa;
 
     const rec = {
         vanity,
         guildId: gid,
         headers: Object.freeze(h),
-        // Pre-encoded so fire time does no JSON work and no UTF-8 conversion.
+
         body: Buffer.from(JSON.stringify({ code: vanity }), 'utf8'),
-        // Pre-formatted log lines, so hot-path logging is one array push.
+
         logFire: C.magenta + '>> FIRE ' + vanity + C.reset + '\n'
     };
     prepared.set(vanity, rec);
@@ -73,13 +53,10 @@ export function getPrepared(vanity, guildId) {
 export function unprepare(vanity) { prepared.delete(vanity); }
 export function preparedCount() { return prepared.size; }
 
-/** Rebuild every cached request; cheap and rare (MFA refresh, config edit). */
 export function rebuildAll() {
     for (const [vanity, rec] of prepared) prepare(vanity, rec.guildId);
 }
 onMfaTokenChange(rebuildAll);
-
-// ---------------------------------------------------------------------------
 
 function parseBody(text) {
     if (!text) return null;
@@ -90,14 +67,6 @@ function isCloudflareBlock(text) {
     return typeof text === 'string' && text.indexOf('1015') !== -1 && text.indexOf('error code') !== -1;
 }
 
-/**
- * Fire a prepared claim. Synchronous up to the socket write.
- *
- * @param {object} rec       from prepare()
- * @param {bigint} detectNs  hrtime at the moment the trigger was observed, so
- *                           we can report true detect-to-wire latency
- * @param {string} source    'gateway' | 'manual' | 'api'
- */
 export function fireSync(rec, detectNs, source = 'manual') {
     const tFire = now();
     const { promises, conns } = pool.salvo(rec.headers, rec.body);
@@ -110,7 +79,6 @@ export function fireSync(rec, detectNs, source = 'manual') {
         });
     }
 
-    // Hot-path logging: one push of a pre-built string, drained later.
     log.hot(rec.logFire);
 
     const detectToWireMs = detectNs ? Number(tWire - detectNs) / NS_PER_MS : null;
@@ -119,12 +87,10 @@ export function fireSync(rec, detectNs, source = 'manual') {
     return settle(rec, promises, conns, { detectToWireMs, dispatchMs, source, tFire });
 }
 
-/** Resolve with the first usable response; the rest are drained and ignored. */
 async function settle(rec, promises, conns, timing) {
     let winner = null;
     let lastErr = null;
 
-    // Promise.any semantics, but we also want the losers' errors for diagnosis.
     const results = await Promise.allSettled(promises);
     for (const r of results) {
         if (r.status === 'fulfilled') {
@@ -184,7 +150,6 @@ async function interpret(rec, resp, timing, salvoCount) {
         return out;
     }
 
-    // 429: obey Discord rather than hammering into a longer ban.
     if (resp.status === 429) {
         const retryAfter = Number(data.retry_after || 1);
         log.warn('Rate limited on ' + rec.vanity + ' -- retry_after=' + retryAfter + 's global=' + !!data.global);
@@ -193,8 +158,6 @@ async function interpret(rec, resp, timing, salvoCount) {
         return out;
     }
 
-    // MFA challenge: solve once and retry immediately. This costs two extra
-    // round trips, which is why the token is kept warm in the background.
     if (data.code === 60003 && data.mfa && data.mfa.ticket) {
         log.warn('MFA challenge on claim for ' + rec.vanity + ' -- solving and retrying');
         const token = await solveMfa(data.mfa.ticket, data.mfa.methods || []);
@@ -207,8 +170,6 @@ async function interpret(rec, resp, timing, salvoCount) {
         return out;
     }
 
-    // On success Discord echoes the guild's vanity object: { code, uses }.
-    // Note `code` is overloaded -- a string here, a numeric error code above.
     const ok = (resp.status === 200 || resp.status === 204) &&
         (data.code === rec.vanity || data.vanity_url_code === rec.vanity);
 
@@ -231,7 +192,6 @@ async function interpret(rec, resp, timing, salvoCount) {
     return out;
 }
 
-/** Convenience entry point for manual/API snipes. */
 export function claim(vanity, guildId, source = 'manual') {
     return fireSync(getPrepared(vanity, guildId), now(), source);
 }

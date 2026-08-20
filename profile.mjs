@@ -1,25 +1,3 @@
-/**
- * Latency profiler.  Run on the VPS:  npm run profile
- *
- * Decomposes the end-to-end claim time into the parts you control and the parts
- * Discord controls, so tuning is driven by measurement instead of guesswork.
- *
- * What each number means:
- *
- *   DNS / TCP / TLS / h2      one-time connection setup. A warm pool pays this
- *                             ZERO times per claim -- it is shown only to prove
- *                             the pool is worth having.
- *   GET /users/@me            round trip for a trivial authenticated read. This
- *                             is your true network + Discord-API floor.
- *   PATCH vanity-url          round trip for the real endpoint, using a code
- *                             that is guaranteed to be rejected. The gap
- *                             between this and the GET is what the vanity
- *                             handler itself costs.
- *
- * If PATCH TTFB comes back around 450ms, then a ~925ms successful claim is
- * Discord's own processing and no client change will reach 300ms round trip.
- * What you optimise then is detect-to-wire, not round trip.
- */
 import tls from 'node:tls';
 import net from 'node:net';
 import http2 from 'node:http2';
@@ -93,7 +71,7 @@ function timeConnect(host, ip) {
             tlsSock.once('error', () => resolve(null));
         });
         sock.once('error', () => resolve(null));
-        setTimeout(() => { try { sock.destroy(); } catch {} resolve(null); }, 10000).unref();
+        setTimeout(() => { try { sock.destroy(); } catch { } resolve(null); }, 10000).unref();
     });
 }
 
@@ -170,8 +148,7 @@ async function profileHost(host) {
     }
     console.log('  ' + 'h2 session setup total'.padEnd(26) + ' ' + f(setupMs) + ' ms  (paid once, never per claim)');
 
-    // Warm-up request primes HPACK; excluded from the samples.
-    try { await req(session, host, 'GET', '/api/' + config.apiVersion + '/users/@me'); } catch {}
+    try { await req(session, host, 'GET', '/api/' + config.apiVersion + '/users/@me'); } catch { }
 
     const getTtfb = [], getTotal = [];
     let authOk = true;
@@ -180,7 +157,7 @@ async function profileHost(host) {
             const r = await req(session, host, 'GET', '/api/' + config.apiVersion + '/users/@me');
             if (r.status === 401) { authOk = false; break; }
             getTtfb.push(r.ttfb); getTotal.push(r.total);
-        } catch {}
+        } catch { }
         await sleep(150);
     }
 
@@ -197,8 +174,6 @@ async function profileHost(host) {
     let patchSt = stats([]);
     if (config.guildId && PATCH_SAMPLES > 0) {
         const patchTtfb = [];
-        // A code that cannot succeed, so we measure the endpoint without ever
-        // taking a vanity. Kept to a few samples: this endpoint is rate limited.
         const junk = 'zz' + Math.random().toString(36).slice(2, 10);
         for (let i = 0; i < PATCH_SAMPLES; i++) {
             try {
@@ -207,7 +182,7 @@ async function profileHost(host) {
                 if (r.status === 429) { console.log('  \x1b[33mrate limited during PATCH probe, stopping\x1b[0m'); break; }
                 patchTtfb.push(r.ttfb);
                 if (i === 0) console.log('  ' + 'PATCH first response'.padEnd(26) + ' ' + r.status + ' ' + r.body.slice(0, 90));
-            } catch (e) { /* ignore */ }
+            } catch (e) {  }
             await sleep(1200);
         }
         patchSt = stats(patchTtfb);

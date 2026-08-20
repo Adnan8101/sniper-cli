@@ -1,26 +1,12 @@
-/**
- * Target registry.
- *
- * This is the hot path's source of truth and it lives entirely in memory. The
- * database is an asynchronous mirror, never a dependency -- a slow or dropped
- * Mongo connection must not be able to delay or block a claim.
- */
 import config from './config.mjs';
 import { log } from './logger.mjs';
 import { prepare, unprepare } from './claim.mjs';
 import { TargetModel, dbReady, setClaimedHook } from './store.mjs';
 
-/** vanity -> target record */
 export const targets = new Map();
 
-/** guildId -> the vanity that guild currently holds (as far as we know) */
 export const guildVanity = new Map();
 
-/**
- * Guild ids worth scanning gateway frames for: those currently holding a vanity
- * we are targeting. Kept as a Set of strings so the gateway can test frames
- * against it with a plain Buffer.indexOf.
- */
 export const trackedGuildIds = new Set();
 
 function recomputeTracked() {
@@ -28,7 +14,7 @@ function recomputeTracked() {
     for (const [gid, vanity] of guildVanity) {
         if (vanity && targets.has(vanity)) trackedGuildIds.add(gid);
     }
-    // Our own claim guild always matters, so we can log its vanity changes.
+
     if (config.guildId) trackedGuildIds.add(String(config.guildId));
 }
 
@@ -59,7 +45,7 @@ export function addTarget({ vanity, guildId }) {
         createdAt: new Date()
     };
     targets.set(v, rec);
-    // Build the frozen request now so the hot path never has to.
+
     prepare(v, rec.guildId);
     recomputeTracked();
 
@@ -117,10 +103,9 @@ export function activeCount() {
     return n;
 }
 
-/** Load persisted targets into memory at boot. Best effort. */
 export async function hydrateFromDb() {
     if (!dbReady()) {
-        // Fall back to whatever is listed in config.json.
+
         for (const v of config.vanityUrls || []) {
             try { addTarget({ vanity: v }); } catch {}
         }

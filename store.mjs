@@ -1,10 +1,3 @@
-/**
- * Persistence. Strictly optional and strictly asynchronous.
- *
- * Nothing in here may ever be awaited from the claim path. Writes are
- * fire-and-forget; if Mongo is slow, unreachable, or not configured at all, the
- * sniper carries on at full speed and simply keeps its history in memory.
- */
 import mongoose from 'mongoose';
 import config from './config.mjs';
 import { log, colors as C } from './logger.mjs';
@@ -32,15 +25,9 @@ const logSchema = new mongoose.Schema({
 export const TargetModel = mongoose.model('Target', targetSchema);
 export const LogModel = mongoose.model('Log', logSchema);
 
-/**
- * Hook fired when a claim succeeds. targets.mjs registers here so claim.mjs
- * never has to import targets.mjs, which would close an import cycle
- * (targets -> claim -> targets).
- */
 let onClaimed = () => {};
 export function setClaimedHook(fn) { onClaimed = fn; }
 
-/** In-memory history, always available even with no database. */
 const history = [];
 const HISTORY_MAX = 500;
 
@@ -51,7 +38,6 @@ function push(entry) {
     if (history.length > HISTORY_MAX) history.shift();
 }
 
-/** Record a snipe outcome. Never blocks, never throws. */
 export function recordSnipe(type, vanity, status, details, elapsedTime, claimed = false) {
     const entry = { type, vanity, status, details, elapsedTime, timestamp: new Date() };
     push(entry);

@@ -1,11 +1,3 @@
-/**
- * Entry point.
- *
- * Startup order is deliberate: everything that has to be warm when a vanity
- * drops is brought up and confirmed BEFORE the gateway starts delivering
- * events. Connecting the gateway first would mean the first drop after boot
- * races an unwarmed connection pool.
- */
 import config from './config.mjs';
 import { log, colors as C } from './logger.mjs';
 import { pool } from './h2pool.mjs';
@@ -24,11 +16,6 @@ const MFA_GIVE_UP_AFTER = 5;
 
 let mfaTimer = null;
 
-/**
- * Re-schedules itself with exponential backoff. A flat interval would keep
- * retrying a failing solve against Discord's sensitive-action endpoint forever,
- * which is exactly the pattern that gets an account flagged.
- */
 function scheduleMfaRefresh(delay = MFA_BASE_INTERVAL_MS) {
     clearTimeout(mfaTimer);
     mfaTimer = setTimeout(async () => {
@@ -62,11 +49,8 @@ async function main() {
         '  node ' + process.version + '  host=' + config.discordHost);
     preflight();
 
-    // 1. API server first, so the frontend can always reach us and show what
-    //    is happening -- even while the pool is still warming or failing.
     startApiServer();
 
-    // 2. Connection pool: this is the thing that must never be cold.
     log.info('Warming HTTP/2 pool (' + config.poolSize + ' connections)...');
     await pool.init();
     const p = pool.status();
@@ -76,16 +60,12 @@ async function main() {
         log.info(C.green + p.ready + '/' + p.size + ' connections warm' + C.reset);
     }
 
-    // 3. Persistence (optional, never blocking).
     await connectDB();
     await hydrateFromDb();
     log.info(targets.size + ' target(s) loaded and pre-built');
 
-    // 4. Solve the MFA gate ahead of time so a claim never has to.
     await refreshMfaToken();
 
-    // 5. Only now start receiving events: everything a claim needs is warm.
-    
     connectGateway();
     scheduleMfaRefresh();
 
@@ -102,8 +82,8 @@ function shutdown(signal) {
     shuttingDown = true;
     log.info('Received ' + signal + ', shutting down');
     clearTimeout(mfaTimer);
-    try { disconnectGateway(); } catch {}
-    try { pool.destroy(); } catch {}
+    try { disconnectGateway(); } catch { }
+    try { pool.destroy(); } catch { }
     log.flushSync();
     setTimeout(() => process.exit(0), 250).unref();
 }
