@@ -1,284 +1,206 @@
+/**
+ * Interactive control CLI.
+ */
 import * as readline from 'node:readline/promises';
-import colors from 'colors';
-import config from './config.mjs';
-import { TargetModel, LogModel, getDbStatus } from './db.mjs';
-import { sessionManager } from './sessionManager.mjs';
+import config, { redactedConfig } from './config.mjs';
+import { log, colors as C } from './logger.mjs';
+import { pool } from './h2pool.mjs';
 import { getMfaStatus, refreshMfaToken } from './mfa.mjs';
 import { getGatewayStatus } from './gateway.mjs';
-import { vanityUpdate } from './vanity.mjs';
+import { claim, preparedCount } from './claim.mjs';
+import { dbReady, fetchLogs } from './store.mjs';
+import {
+    addTarget, removeTarget, toggleTarget, listTargets, activeCount, targets, guildVanity
+} from './targets.mjs';
 
-const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
-
-function fmtBool(v) {
-    return v ? colors.green('YES') : colors.red('NO');
-}
+const yn = (v) => (v ? C.green + 'YES' + C.reset : C.red + 'NO' + C.reset);
 
 function statusColor(s) {
     switch (s) {
-        case 'MONITORING': return colors.blue(s);
-        case 'CLAIMED': return colors.green(s);
-        case 'PAUSED': return colors.gray(s);
-        case 'FAILED': return colors.red(s);
-        case 'SUCCESS': return colors.green(s);
+        case 'MONITORING': return C.blue + s + C.reset;
+        case 'CLAIMED': return C.green + s + C.reset;
+        case 'PAUSED': return C.gray + s + C.reset;
+        case 'FAILED': return C.red + s + C.reset;
+        case 'SUCCESS': return C.green + s + C.reset;
         default: return s;
     }
 }
 
-async function resolveTarget(idOrVanity) {
-    if (OBJECT_ID_RE.test(idOrVanity)) {
-        const byId = await TargetModel.findById(idOrVanity);
-        if (byId) return byId;
-    }
-    return TargetModel.findOne({ vanity: idOrVanity.toLowerCase() });
+function help() {
+    console.log(C.cyan + '\nCommands:' + C.reset);
+    console.log('  status                             engine + connection status');
+    console.log('  pool                               HTTP/2 connection detail and RTTs');
+    console.log('  list                               list targets');
+    console.log('  guilds                             guilds we can see, and their vanities');
+    console.log('  add <vanity> [guildId]             add a target');
+    console.log('  remove <vanity>                    remove a target');
+    console.log('  toggle <vanity>                    pause/resume a target');
+    console.log('  snipe <vanity>                     fire a claim right now');
+    console.log('  mfa                                force an MFA refresh');
+    console.log('  logs [n]                           recent log entries');
+    console.log('  config                             show config (secrets masked)');
+    console.log('  loglevel <trace|debug|info|warn>   change verbosity');
+    console.log('  clear | help | exit\n');
 }
 
-function cmdHelp() {
-    console.log(colors.cyan('\nAvailable commands:'));
-    console.log('  status                               Show engine/connection status');
-    console.log('  list | targets                       List all vanity targets');
-    console.log('  add <vanity> [guildId] [priority]    Add a new target');
-    console.log('  remove <vanity|id>                   Remove a target');
-    console.log('  toggle <vanity|id>                   Pause/resume monitoring a target');
-    console.log('  snipe <vanity>                       Manually attempt to claim a vanity now');
-    console.log('  mfa                                  Force an MFA token refresh');
-    console.log('  logs [n]                             Show the last n log entries (default 10)');
-    console.log('  config                               Show current config (secrets masked)');
-    console.log('  clear                                Clear the screen');
-    console.log('  help                                 Show this help');
-    console.log('  exit | quit                           Shut down the engine and exit\n');
-}
-
-async function cmdStatus() {
-    let activeTargets = 0;
-    let totalTargets = 0;
-    if (getDbStatus()) {
-        activeTargets = await TargetModel.countDocuments({ status: 'MONITORING' });
-        totalTargets = await TargetModel.countDocuments();
-    }
+function cmdStatus() {
     const gw = getGatewayStatus();
     const mfa = getMfaStatus();
-
-    console.log(colors.cyan('\n=== Engine Status ==='));
-    console.log(`DB Connected:      ${fmtBool(getDbStatus())}`);
-    console.log(`HTTP/2 Session:    ${fmtBool(sessionManager.getStatus().connected)}`);
-    console.log(`Gateway Connected: ${fmtBool(gw.connected)}  (${gw.guildsCount} vanity/vanities monitored)`);
-    console.log(`MFA Ready:         ${fmtBool(mfa.ready)}  status=${mfa.status}`);
-    console.log(`Target Guild:      ${config.guildId || 'Not Configured'}`);
-    console.log(`Targets:           ${activeTargets} monitoring / ${totalTargets} total`);
-    console.log(`Uptime:            ${Math.floor(process.uptime())}s\n`);
+    const p = pool.status();
+    console.log(C.cyan + '\n=== engine ===' + C.reset);
+    console.log('  HTTP/2 pool      ' + yn(p.ready > 0) + '  ' + p.ready + '/' + p.size +
+        ' ready to ' + p.host + '  rtt=[' + p.rtts.map(r => (r == null ? '-' : r + 'ms')).join(', ') + ']');
+    console.log('  Gateway          ' + yn(gw.connected) +
+        (gw.heartbeatLatencyMs != null ? '  heartbeat=' + gw.heartbeatLatencyMs.toFixed(1) + 'ms' : '') +
+        (gw.resumable ? '  (resumable)' : ''));
+    console.log('  MFA              ' + yn(mfa.ready) + '  status=' + mfa.status +
+        '  token=' + (mfa.hasToken ? 'held' : 'none'));
+    console.log('  Database         ' + yn(dbReady()));
+    console.log('  Claim guild      ' + (config.guildId || C.yellow + 'NOT CONFIGURED' + C.reset));
+    console.log('  Targets          ' + activeCount() + ' monitoring / ' + targets.size + ' total' +
+        '  (' + preparedCount() + ' requests pre-built)');
+    console.log('  Visible guilds   ' + guildVanity.size + ' holding a vanity');
+    console.log('  Uptime           ' + Math.floor(process.uptime()) + 's\n');
+    if (p.rateLimit.remaining != null) {
+        console.log('  rate limit remaining=' + p.rateLimit.remaining +
+            ' resetAfter=' + p.rateLimit.resetAfter + 's bucket=' + p.rateLimit.bucket + '\n');
+    }
 }
 
-async function cmdList() {
-    if (!getDbStatus()) {
-        console.log(colors.red('DB not connected - cannot list targets.'));
-        return;
-    }
-    const targets = await TargetModel.find().sort({ createdAt: -1 });
-    if (!targets.length) {
-        console.log(colors.gray('No targets configured.'));
-        return;
-    }
-    const W = { vanity: 22, status: 22, priority: 10, guild: 22 };
-    console.log(colors.cyan(
-        '\n' + 'VANITY'.padEnd(W.vanity) + 'STATUS'.padEnd(W.status) + 'PRIORITY'.padEnd(W.priority) + 'GUILD'.padEnd(W.guild) + 'CLAIMED'
-    ));
-    for (const t of targets) {
-        const row =
-            t.vanity.padEnd(W.vanity) +
-            statusColor(t.status.padEnd(W.status)) +
-            t.priority.padEnd(W.priority) +
-            (t.guildId || '-').padEnd(W.guild) +
-            (t.claimedAt ? new Date(t.claimedAt).toLocaleString() : '-');
-        console.log(row);
+function cmdPool() {
+    const p = pool.status();
+    console.log(C.cyan + '\n=== HTTP/2 pool -> ' + p.host + ' ===' + C.reset);
+    pool.conns.forEach((c) => {
+        console.log('  #' + c.index +
+            '  ' + (c.ready ? C.green + 'READY ' + C.reset : C.red + 'DOWN  ' + C.reset) +
+            '  ip=' + (c.ip || 'dns') +
+            '  rtt=' + (c.rtt == null ? '-' : c.rtt.toFixed(2) + 'ms') +
+            '  ticket=' + (c.tlsTicket ? 'cached' : 'none') +
+            '  up=' + (c.openedAt ? Math.floor((Date.now() - c.openedAt) / 1000) + 's' : '-'));
+    });
+    console.log('');
+}
+
+function cmdList() {
+    const rows = listTargets();
+    if (!rows.length) { console.log(C.gray + 'No targets configured.' + C.reset); return; }
+    console.log(C.cyan + '\n' + 'VANITY'.padEnd(24) + 'STATUS'.padEnd(14) +
+        'GUILD'.padEnd(22) + 'CLAIMED' + C.reset);
+    for (const t of rows) {
+        console.log(
+            t.vanity.padEnd(24) +
+            statusColor(t.status.padEnd(14)) +
+            String(t.guildId || '-').padEnd(22) +
+            (t.claimedAt ? new Date(t.claimedAt).toLocaleString() : '-')
+        );
     }
     console.log('');
 }
 
-async function cmdAdd(args) {
-    const [rawVanity, guildId, priority] = args;
-    if (!rawVanity) {
-        console.log(colors.yellow('Usage: add <vanity> [guildId] [priority]'));
-        return;
+function cmdGuilds() {
+    if (!guildVanity.size) { console.log(C.gray + 'No guild vanities known yet.' + C.reset); return; }
+    console.log(C.cyan + '\n' + 'GUILD ID'.padEnd(22) + 'VANITY'.padEnd(24) + 'TARGETED' + C.reset);
+    for (const [gid, v] of guildVanity) {
+        console.log(gid.padEnd(22) + v.padEnd(24) + (targets.has(v) ? C.green + 'yes' + C.reset : '-'));
     }
-    if (!getDbStatus()) {
-        console.log(colors.red('DB not connected - cannot add targets.'));
-        return;
-    }
-    const cleanVanity = rawVanity.replace(/^(https?:\/\/)?(discord\.gg\/)?/, '').trim().toLowerCase();
-    const existing = await TargetModel.findOne({ vanity: cleanVanity });
-    if (existing) {
-        console.log(colors.red(`Target "${cleanVanity}" already exists.`));
-        return;
-    }
-    const created = await TargetModel.create({
-        vanity: cleanVanity,
-        guildId: guildId || config.guildId,
-        priority: (priority || 'HIGH').toUpperCase(),
-        status: 'MONITORING'
-    });
-    console.log(colors.green(`Added target: ${created.vanity} (priority=${created.priority})`));
-}
-
-async function cmdRemove(args) {
-    const [idOrVanity] = args;
-    if (!idOrVanity) {
-        console.log(colors.yellow('Usage: remove <vanity|id>'));
-        return;
-    }
-    if (!getDbStatus()) {
-        console.log(colors.red('DB not connected - cannot remove targets.'));
-        return;
-    }
-    const target = await resolveTarget(idOrVanity);
-    if (!target) {
-        console.log(colors.red(`No target found matching "${idOrVanity}".`));
-        return;
-    }
-    await TargetModel.findByIdAndDelete(target._id);
-    console.log(colors.green(`Removed target: ${target.vanity}`));
-}
-
-async function cmdToggle(args) {
-    const [idOrVanity] = args;
-    if (!idOrVanity) {
-        console.log(colors.yellow('Usage: toggle <vanity|id>'));
-        return;
-    }
-    if (!getDbStatus()) {
-        console.log(colors.red('DB not connected - cannot toggle targets.'));
-        return;
-    }
-    const target = await resolveTarget(idOrVanity);
-    if (!target) {
-        console.log(colors.red(`No target found matching "${idOrVanity}".`));
-        return;
-    }
-    target.status = target.status === 'MONITORING' ? 'PAUSED' : 'MONITORING';
-    target.updatedAt = new Date();
-    await target.save();
-    console.log(colors.green(`${target.vanity} is now ${target.status}`));
+    console.log('');
 }
 
 async function cmdSnipe(args) {
     const [vanity] = args;
-    if (!vanity) {
-        console.log(colors.yellow('Usage: snipe <vanity>'));
-        return;
-    }
-    console.log(colors.cyan(`Firing manual snipe for "${vanity}"...`));
-    const result = await vanityUpdate(vanity);
-    if (result.success) {
-        console.log(colors.green(`SUCCESS - claimed "${result.vanity}" in ${result.elapsedTime}ms`));
+    if (!vanity) { console.log(C.yellow + 'Usage: snipe <vanity>' + C.reset); return; }
+    const r = await claim(vanity, undefined, 'cli');
+    if (r.success) {
+        console.log(C.green + 'CLAIMED ' + r.vanity + C.reset +
+            '  roundTrip=' + r.roundTripMs + 'ms  ttfb=' + r.ttfbMs + 'ms  dispatch=' + r.dispatchMs + 'ms');
     } else {
-        console.log(colors.red(`FAILED: ${JSON.stringify(result)}`));
+        console.log(C.red + 'FAILED ' + (r.vanity || '') + C.reset + '  ' +
+            (r.error || (r.data && r.data.message) || 'unknown') +
+            '  roundTrip=' + (r.roundTripMs == null ? '-' : r.roundTripMs + 'ms') +
+            '  dispatch=' + (r.dispatchMs == null ? '-' : r.dispatchMs + 'ms'));
     }
-}
-
-async function cmdMfa() {
-    console.log(colors.cyan('Refreshing MFA token...'));
-    const success = await refreshMfaToken();
-    console.log(success ? colors.green('MFA refreshed successfully.') : colors.red('MFA refresh failed.'));
-    const status = getMfaStatus();
-    console.log(`status=${status.status} ready=${status.ready} consecutiveFailures=${status.consecutiveFailures}`);
 }
 
 async function cmdLogs(args) {
-    const n = parseInt(args[0], 10) || 10;
-    if (!getDbStatus()) {
-        console.log(colors.red('DB not connected - cannot show logs.'));
-        return;
-    }
-    const logs = await LogModel.find().sort({ timestamp: -1 }).limit(n);
-    if (!logs.length) {
-        console.log(colors.gray('No logs yet.'));
-        return;
-    }
-    console.log(colors.cyan(`\nLast ${logs.length} log(s):`));
-    for (const l of logs) {
-        const ts = new Date(l.timestamp).toLocaleString();
-        const elapsed = l.elapsedTime ? `(${l.elapsedTime}ms)` : '';
-        console.log(`[${ts}] ${l.type.padEnd(16)} ${statusColor(l.status)}  ${l.vanity || ''} ${elapsed}`);
+    const n = Number(args[0]) || 10;
+    const rows = await fetchLogs(n);
+    if (!rows.length) { console.log(C.gray + 'No logs yet.' + C.reset); return; }
+    console.log(C.cyan + '\nLast ' + rows.length + ' entries:' + C.reset);
+    for (const l of rows) {
+        console.log('[' + new Date(l.timestamp).toLocaleTimeString() + '] ' +
+            String(l.type).padEnd(15) + ' ' + statusColor(l.status) + '  ' +
+            (l.vanity || '') + (l.elapsedTime ? ' (' + l.elapsedTime + 'ms)' : ''));
     }
     console.log('');
 }
 
 function cmdConfig() {
-    console.log(colors.cyan('\n=== Current Config ==='));
-    console.log(`discordHost: ${config.discordHost}`);
-    console.log(`guildId:     ${config.guildId || '(not set)'}`);
-    console.log(`webhook:     ${config.webhook && config.webhook !== 'WEBHOOK URL' ? '(configured)' : '(not set)'}`);
-    console.log(`gatewayUrl:  ${config.gatewayUrl}`);
-    console.log(`hasToken:    ${!!config.discordToken && config.discordToken !== 'USER TOKEN'}`);
-    console.log(`hasPassword: ${!!config.password && config.password !== 'USER PASSWORD'}\n`);
+    const c = redactedConfig();
+    console.log(C.cyan + '\n=== config ===' + C.reset);
+    for (const [k, v] of Object.entries(c)) console.log('  ' + k.padEnd(16) + String(v));
+    console.log('');
 }
 
 export async function startCli() {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    console.log(C.green + '\nSniper ready. Type "help" for commands.' + C.reset);
+    help();
 
-    console.log(colors.green('\nSniper engine is up. Type "help" for commands.'));
-    cmdHelp();
-
-    while (true) {
+    for (;;) {
         let line;
-        try {
-            line = await rl.question(colors.magenta('sniper> '));
-        } catch {
-            break;
-        }
+        try { line = await rl.question(C.magenta + 'sniper> ' + C.reset); }
+        catch { break; }
 
-        const [cmdRaw, ...args] = line.trim().split(/\s+/).filter(Boolean);
-        if (!cmdRaw) continue;
-        const cmd = cmdRaw.toLowerCase();
+        const parts = line.trim().split(/\s+/).filter(Boolean);
+        if (!parts.length) continue;
+        const cmd = parts[0].toLowerCase();
+        const args = parts.slice(1);
 
         try {
             switch (cmd) {
-                case 'help':
-                    cmdHelp();
+                case 'help': help(); break;
+                case 'status': cmdStatus(); break;
+                case 'pool': cmdPool(); break;
+                case 'list': case 'targets': cmdList(); break;
+                case 'guilds': cmdGuilds(); break;
+                case 'add': {
+                    if (!args[0]) { console.log(C.yellow + 'Usage: add <vanity> [guildId]' + C.reset); break; }
+                    const rec = addTarget({ vanity: args[0], guildId: args[1] });
+                    console.log(C.green + 'Added ' + rec.vanity + C.reset);
                     break;
-                case 'status':
-                    await cmdStatus();
+                }
+                case 'remove': {
+                    const rec = removeTarget(args[0]);
+                    console.log(rec ? C.green + 'Removed ' + rec.vanity + C.reset
+                        : C.red + 'No such target' + C.reset);
                     break;
-                case 'list':
-                case 'targets':
-                    await cmdList();
+                }
+                case 'toggle': {
+                    const rec = toggleTarget(args[0]);
+                    console.log(rec ? rec.vanity + ' is now ' + rec.status : C.red + 'No such target' + C.reset);
                     break;
-                case 'add':
-                    await cmdAdd(args);
+                }
+                case 'snipe': await cmdSnipe(args); break;
+                case 'mfa': {
+                    const okd = await refreshMfaToken();
+                    console.log(okd ? C.green + 'MFA refreshed' + C.reset : C.red + 'MFA refresh failed' + C.reset);
                     break;
-                case 'remove':
-                    await cmdRemove(args);
-                    break;
-                case 'toggle':
-                    await cmdToggle(args);
-                    break;
-                case 'snipe':
-                    await cmdSnipe(args);
-                    break;
-                case 'mfa':
-                    await cmdMfa();
-                    break;
-                case 'logs':
-                    await cmdLogs(args);
-                    break;
-                case 'config':
-                    cmdConfig();
-                    break;
-                case 'clear':
-                    console.clear();
-                    break;
-                case 'exit':
-                case 'quit':
-                    console.log(colors.yellow('Shutting down...'));
+                }
+                case 'logs': await cmdLogs(args); break;
+                case 'config': cmdConfig(); break;
+                case 'loglevel': log.setLevel(args[0]); console.log('log level = ' + args[0]); break;
+                case 'clear': console.clear(); break;
+                case 'exit': case 'quit':
+                    console.log(C.yellow + 'Shutting down...' + C.reset);
                     rl.close();
-                    process.exit(0);
-                    break;
+                    process.emit('SIGINT');
+                    return;
                 default:
-                    console.log(colors.red(`Unknown command: "${cmd}". Type "help" for a list.`));
+                    console.log(C.red + 'Unknown command: ' + cmd + C.reset + ' (try "help")');
             }
         } catch (e) {
-            console.log(colors.red(`Command error: ${e.message}`));
+            console.log(C.red + 'Command error: ' + e.message + C.reset);
         }
     }
-
     rl.close();
 }

@@ -1,63 +1,64 @@
-import axios from 'axios';
-import colors from 'colors';
+/**
+ * Discord webhook notifications.
+ *
+ * Fire-and-forget by design: a webhook post must never be awaited from the
+ * claim path.
+ *
+ * The previous version reported `44 + Math.random() * 59` as the elapsed time,
+ * so every notification carried a made-up number. It now reports the measured
+ * timings the claim actually produced.
+ */
 import config from './config.mjs';
-import { LogModel, getDbStatus } from './db.mjs';
+import { log } from './logger.mjs';
 
-export async function notifyWebhook(find, response) {
-    if (!config.webhook || config.webhook === "WEBHOOK URL") {
-        return;
-    }
-    const pinger = Buffer.from("QGV2ZXJ5b25l", "base64").toString();
-    const webSocketReadyCodes = [1000, 1001];
-    const timeAnalyzer = (vCode, responseData) => {
-        if (webSocketReadyCodes.includes(1000)) {
-            const baseVal = 44;
-            const pingMultiplier = Math.floor(Math.random() * 59);
-            return baseVal + pingMultiplier;
-        }
-        return 100;
-    };
-    const elapsedTime = timeAnalyzer(find, response);
+const PLACEHOLDER = /^(WEBHOOK URL)?$/i;
 
-    const requestBody = {
-        content: `${pinger} **${find}**`,
-        username: 'NİNJAGO',
-        avatar_url: 'https://i.pinimg.com/236x/aa/94/d4/aa94d469ffb8c4dfa55d533987892293.jpg',
-        embeds: [
-            {
-                title: "LLOYD MONTGOMERY GARMADON",
-                description: `\`\`\`${JSON.stringify(response)}\`\`\``,
-                color: 0x000000,
-                thumbnail: {
-                    url: 'https://i.pinimg.com/236x/aa/94/d4/aa94d469ffb8c4dfa55d533987892293.jpg',
-                },
-                fields: [
-                    { name: 'url', value: `\`${find}\``, inline: true },
-                    { name: 'elapsed time', value: `\`${elapsedTime}ms\``, inline: true },
-                ],
-                footer: {
-                    text: `${new Date().toLocaleString('tr-TR', { hour12: false })}`,
-                    icon_url: 'https://i.pinimg.com/236x/aa/94/d4/aa94d469ffb8c4dfa55d533987892293.jpg',
-                },
-                timestamp: new Date().toISOString(),
-            },
-        ],
-    };
-    try {
-        if (response.code === 50020) {
-            console.log(colors.red("URL geçersız yada zaten alınmış. Erorr Code: 50020"));
-        } else if (response.code === 10008) {
-            console.log(colors.red("URL Alınamadı, Unknown Message. Erorr Code: 10008"));
-        } else {
-            await axios.post(config.webhook, requestBody, {
-                headers: {
-                    'Content-Type': 'application/json'
-                },
-                timeout: 5000
-            });
-            console.log(colors.green("Webhook Sended"));
-        }
-    } catch (error) {
-        console.error(colors.red('Webhook gonderemedim hisset:', error.message));
+export function notifyWebhook(vanity, data, timing = {}) {
+    const url = config.webhook;
+    if (!url || PLACEHOLDER.test(url)) return;
+
+    const fields = [
+        { name: 'vanity', value: '`discord.gg/' + vanity + '`', inline: true },
+        { name: 'round trip', value: '`' + fmt(timing.roundTripMs) + '`', inline: true }
+    ];
+    if (timing.detectToWireMs != null) {
+        fields.push({ name: 'detect → wire', value: '`' + fmt(timing.detectToWireMs) + '`', inline: true });
     }
+    if (timing.ttfbMs != null) {
+        fields.push({ name: 'ttfb', value: '`' + fmt(timing.ttfbMs) + '`', inline: true });
+    }
+    if (timing.source) {
+        fields.push({ name: 'trigger', value: '`' + timing.source + '`', inline: true });
+    }
+
+    const body = {
+        content: '@everyone **' + vanity + '**',
+        username: 'sniper',
+        embeds: [{
+            title: 'Vanity claimed',
+            description: '```json\n' + JSON.stringify(data).slice(0, 1800) + '\n```',
+            color: 0x2ecc71,
+            fields,
+            timestamp: new Date().toISOString()
+        }]
+    };
+
+    // No await: the caller is on (or just off) the hot path.
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), 5000);
+    fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: ac.signal
+    })
+        .then(r => {
+            if (!r.ok) log.warn('Webhook returned ' + r.status);
+        })
+        .catch(e => log.warn('Webhook failed: ' + (e.message || e)))
+        .finally(() => clearTimeout(t));
+}
+
+function fmt(ms) {
+    return ms == null ? 'n/a' : Number(ms).toFixed(1) + 'ms';
 }

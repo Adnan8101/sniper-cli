@@ -1,220 +1,168 @@
+/**
+ * HTTP API for the frontend.
+ *
+ * Route shapes are unchanged from the previous backend so the Next.js app keeps
+ * working as-is. Targets are keyed by their vanity, which is exposed as both
+ * `_id` and `id` for compatibility with the existing frontend types.
+ */
 import express from 'express';
 import cors from 'cors';
-import config, { updateConfig } from './config.mjs';
-import { TargetModel, LogModel, SettingsModel, getDbStatus } from './db.mjs';
-import { sessionManager } from './sessionManager.mjs';
+import config, { updateConfig, redactedConfig } from './config.mjs';
+import { log } from './logger.mjs';
+import { pool } from './h2pool.mjs';
 import { getMfaStatus, refreshMfaToken } from './mfa.mjs';
-import { getGatewayStatus, connectWebSocket } from './gateway.mjs';
-import { vanityUpdate } from './vanity.mjs';
+import { getGatewayStatus, connectGateway } from './gateway.mjs';
+import { claim } from './claim.mjs';
+import { dbReady, fetchLogs } from './store.mjs';
+import {
+    addTarget, removeTarget, toggleTarget, listTargets, activeCount,
+    targets, guildVanity, normalizeVanity
+} from './targets.mjs';
 
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '256kb' }));
 
-// In-memory fallback if DB is still connecting
-let memoryTargets = [];
+function serializeTarget(t) {
+    return {
+        _id: t.vanity,
+        id: t.vanity,
+        vanity: t.vanity,
+        guildId: t.guildId,
+        status: t.status,
+        claimedAt: t.claimedAt,
+        createdAt: t.createdAt,
+        updatedAt: t.claimedAt || t.createdAt
+    };
+}
 
-app.get('/api/status', async (req, res) => {
-    try {
-        let activeTargets = 0;
-        let totalTargets = 0;
+const ok = (res, extra) => res.json(Object.assign({ success: true }, extra));
+const fail = (res, code, error) => res.status(code).json({ success: false, error });
 
-        if (getDbStatus()) {
-            activeTargets = await TargetModel.countDocuments({ status: 'MONITORING' });
-            totalTargets = await TargetModel.countDocuments();
-        } else {
-            activeTargets = memoryTargets.filter(t => t.status === 'MONITORING').length;
-            totalTargets = memoryTargets.length;
-        }
-
-        res.json({
-            success: true,
-            status: {
-                http2Connected: sessionManager.getStatus().connected,
-                gatewayConnected: getGatewayStatus().connected,
-                mfaReady: getMfaStatus().ready,
-                mfaStatus: getMfaStatus().status,
-                dbConnected: getDbStatus(),
-                monitoredGuildsCount: getGatewayStatus().guildsCount,
-                activeTargetsCount: activeTargets,
-                totalTargetsCount: totalTargets,
-                targetGuildId: config.guildId || 'Not Configured',
-                uptime: process.uptime()
-            }
-        });
-    } catch (e) {
-        res.status(500).json({ success: false, error: e.message });
-    }
-});
-
-app.get('/api/targets', async (req, res) => {
-    try {
-        if (getDbStatus()) {
-            const targets = await TargetModel.find().sort({ createdAt: -1 });
-            return res.json({ success: true, targets });
-        }
-        res.json({ success: true, targets: memoryTargets });
-    } catch (e) {
-        res.status(500).json({ success: false, error: e.message });
-    }
-});
-
-app.post('/api/targets', async (req, res) => {
-    try {
-        const { vanity, guildId, priority } = req.body;
-        if (!vanity) {
-            return res.status(400).json({ success: false, error: "Vanity URL code is required" });
-        }
-        const cleanVanity = vanity.replace(/^(https?:\/\/)?(discord\.gg\/)?/, '').trim().toLowerCase();
-
-        if (getDbStatus()) {
-            const existing = await TargetModel.findOne({ vanity: cleanVanity });
-            if (existing) {
-                return res.status(400).json({ success: false, error: "Target vanity already exists in list" });
-            }
-            const newTarget = await TargetModel.create({
-                vanity: cleanVanity,
-                guildId: guildId || config.guildId,
-                priority: priority || 'HIGH',
-                status: 'MONITORING'
-            });
-            return res.json({ success: true, target: newTarget });
-        }
-
-        const newTarget = {
-            _id: `mem-${Date.now()}`,
-            id: `mem-${Date.now()}`,
-            vanity: cleanVanity,
-            guildId: guildId || config.guildId,
-            priority: priority || 'HIGH',
-            status: 'MONITORING',
-            createdAt: new Date().toISOString()
-        };
-        memoryTargets.unshift(newTarget);
-        res.json({ success: true, target: newTarget });
-    } catch (e) {
-        res.status(500).json({ success: false, error: e.message });
-    }
-});
-
-app.put('/api/targets/:id', async (req, res) => {
-    try {
-        const { id } = req.params;
-        const updates = req.body;
-
-        if (getDbStatus()) {
-            const updated = await TargetModel.findByIdAndUpdate(id, { ...updates, updatedAt: new Date() }, { new: true });
-            return res.json({ success: true, target: updated });
-        }
-
-        memoryTargets = memoryTargets.map(t => (t._id === id || t.id === id) ? { ...t, ...updates } : t);
-        res.json({ success: true, target: memoryTargets.find(t => t._id === id || t.id === id) });
-    } catch (e) {
-        res.status(500).json({ success: false, error: e.message });
-    }
-});
-
-app.delete('/api/targets/:id', async (req, res) => {
-    try {
-        const { id } = req.params;
-        if (getDbStatus()) {
-            await TargetModel.findByIdAndDelete(id);
-            return res.json({ success: true });
-        }
-        memoryTargets = memoryTargets.filter(t => t._id !== id && t.id !== id);
-        res.json({ success: true });
-    } catch (e) {
-        res.status(500).json({ success: false, error: e.message });
-    }
-});
-
-app.post('/api/targets/:id/toggle', async (req, res) => {
-    try {
-        const { id } = req.params;
-        if (getDbStatus()) {
-            const target = await TargetModel.findById(id);
-            if (!target) return res.status(404).json({ success: false, error: "Target not found" });
-            target.status = target.status === 'MONITORING' ? 'PAUSED' : 'MONITORING';
-            target.updatedAt = new Date();
-            await target.save();
-            return res.json({ success: true, target });
-        }
-
-        const target = memoryTargets.find(t => t._id === id || t.id === id);
-        if (target) {
-            target.status = target.status === 'MONITORING' ? 'PAUSED' : 'MONITORING';
-        }
-        res.json({ success: true, target });
-    } catch (e) {
-        res.status(500).json({ success: false, error: e.message });
-    }
-});
-
-app.get('/api/logs', async (req, res) => {
-    try {
-        if (getDbStatus()) {
-            const logs = await LogModel.find().sort({ timestamp: -1 }).limit(50);
-            return res.json({ success: true, logs });
-        }
-        res.json({ success: true, logs: [] });
-    } catch (e) {
-        res.status(500).json({ success: false, error: e.message });
-    }
-});
-
-app.get('/api/config', async (req, res) => {
-    res.json({
-        success: true,
-        config: {
-            discordHost: config.discordHost,
-            webhook: config.webhook,
-            guildId: config.guildId,
-            gatewayUrl: config.gatewayUrl,
-            os: config.os,
-            browser: config.browser,
-            device: config.device,
-            hasToken: !!config.discordToken && config.discordToken !== "USER TOKEN",
-            hasPassword: !!config.password && config.password !== "USER PASSWORD"
+app.get('/api/status', (req, res) => {
+    const gw = getGatewayStatus();
+    const mfa = getMfaStatus();
+    const p = pool.status();
+    ok(res, {
+        status: {
+            http2Connected: p.ready > 0,
+            gatewayConnected: gw.connected,
+            mfaReady: mfa.ready,
+            mfaStatus: mfa.status,
+            dbConnected: dbReady(),
+            monitoredGuildsCount: gw.guildsCount,
+            activeTargetsCount: activeCount(),
+            totalTargetsCount: targets.size,
+            targetGuildId: config.guildId || 'Not Configured',
+            uptime: process.uptime(),
+            // extras beyond the original contract
+            pool: p,
+            gateway: gw
         }
     });
 });
 
-app.post('/api/config', async (req, res) => {
+app.get('/api/pool', (req, res) => ok(res, { pool: pool.status() }));
+
+app.get('/api/targets', (req, res) => {
+    ok(res, { targets: listTargets().map(serializeTarget) });
+});
+
+app.post('/api/targets', (req, res) => {
     try {
-        const updated = updateConfig(req.body);
-        if (req.body.discordToken && req.body.discordToken !== "USER TOKEN") {
-            connectWebSocket();
-        }
-        res.json({ success: true, config: updated });
+        const rec = addTarget({ vanity: req.body.vanity, guildId: req.body.guildId });
+        ok(res, { target: serializeTarget(rec) });
     } catch (e) {
-        res.status(500).json({ success: false, error: e.message });
+        fail(res, 400, e.message);
     }
+});
+
+app.put('/api/targets/:id', (req, res) => {
+    const rec = targets.get(normalizeVanity(req.params.id));
+    if (!rec) return fail(res, 404, 'target not found');
+    if (req.body.status) rec.status = req.body.status;
+    if (req.body.guildId) rec.guildId = req.body.guildId;
+    ok(res, { target: serializeTarget(rec) });
+});
+
+app.delete('/api/targets/:id', (req, res) => {
+    const rec = removeTarget(req.params.id);
+    if (!rec) return fail(res, 404, 'target not found');
+    ok(res);
+});
+
+app.post('/api/targets/:id/toggle', (req, res) => {
+    const rec = toggleTarget(req.params.id);
+    if (!rec) return fail(res, 404, 'target not found');
+    ok(res, { target: serializeTarget(rec) });
+});
+
+app.get('/api/logs', async (req, res) => {
+    const limit = Math.min(Number(req.query.limit) || 50, 500);
+    const logs = await fetchLogs(limit);
+    ok(res, { logs: logs.map((l, i) => Object.assign({ _id: String(l._id || i) }, l)) });
+});
+
+/** Live log stream (server-sent events) for the terminal viewer. */
+app.get('/api/logs/stream', (req, res) => {
+    res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        'Connection': 'keep-alive'
+    });
+    for (const r of log.recent(50)) res.write('data: ' + JSON.stringify(r) + '\n\n');
+    const unsubscribe = log.subscribe((rec) => {
+        try { res.write('data: ' + JSON.stringify(rec) + '\n\n'); } catch {}
+    });
+    req.on('close', unsubscribe);
+});
+
+app.get('/api/config', (req, res) => ok(res, { config: redactedConfig() }));
+
+app.post('/api/config', (req, res) => {
+    try {
+        const before = config.discordToken;
+        const updated = updateConfig(req.body || {});
+        if (req.body && req.body.discordToken && req.body.discordToken !== before) {
+            connectGateway();
+        }
+        ok(res, { config: redactedConfig(updated) });
+    } catch (e) {
+        fail(res, 500, e.message);
+    }
+});
+
+app.get('/api/guilds', (req, res) => {
+    ok(res, { guilds: [...guildVanity.entries()].map(([id, vanity]) => ({ id, vanity })) });
 });
 
 app.post('/api/mfa/refresh', async (req, res) => {
     try {
         const success = await refreshMfaToken();
-        res.json({ success, mfaStatus: getMfaStatus() });
+        ok(res, { refreshed: success, mfaStatus: getMfaStatus() });
     } catch (e) {
-        res.status(500).json({ success: false, error: e.message });
+        fail(res, 500, e.message);
     }
 });
 
 app.post('/api/snipe/manual', async (req, res) => {
+    const vanity = normalizeVanity(req.body && req.body.vanity);
+    if (!vanity) return fail(res, 400, 'vanity is required');
     try {
-        const { vanity } = req.body;
-        if (!vanity) {
-            return res.status(400).json({ success: false, error: "Vanity is required" });
-        }
-        const result = await vanityUpdate(vanity);
-        res.json({ success: true, result });
+        const result = await claim(vanity, req.body.guildId, 'api');
+        ok(res, { result });
     } catch (e) {
-        res.status(500).json({ success: false, error: e.message });
+        fail(res, 500, e.message);
     }
 });
 
-export function startApiServer(port = 3001) {
-    app.listen(port, () => {
-        console.log(`Backend API running on http://localhost:${port}`);
-    });
+app.use((err, req, res, next) => {
+    log.error('API error on ' + req.method + ' ' + req.path + ': ' + err.message);
+    if (!res.headersSent) fail(res, 500, err.message);
+});
+
+export function startApiServer(port = config.port || 3001) {
+    const server = app.listen(port, () => log.info('API listening on http://127.0.0.1:' + port));
+    server.on('error', (e) => log.error('API server error: ' + e.message));
+    return server;
 }
