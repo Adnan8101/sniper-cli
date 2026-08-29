@@ -25,8 +25,8 @@ const DEFAULTS = {
     port: 3001,
     logLevel: 'info',
 
-    poolSize: 3,
-    salvoSize: 2,
+    poolSize: 4,
+    salvoSize: 3,
     pingIntervalMs: 15000,
     pingTimeoutMs: 5000,
     snipeCooldownMs: 3000

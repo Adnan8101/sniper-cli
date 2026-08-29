@@ -15,6 +15,31 @@ const NS_PER_MS = 1e6;
 const now = () => process.hrtime.bigint();
 const msSince = (t) => Number(now() - t) / NS_PER_MS;
 
+function probeIp(host, ip) {
+    return new Promise((resolve) => {
+        const t0 = now();
+        let sock;
+        const done = (ms) => { try { sock && sock.destroy(); } catch {} resolve(ms); };
+        try {
+            sock = tls.connect({
+                host: ip, servername: host, port: 443,
+                ALPNProtocols: ['h2'], rejectUnauthorized: true,
+                minVersion: 'TLSv1.3', family: 4, autoSelectFamily: false
+            });
+        } catch { return done(Infinity); }
+        sock.setNoDelay(true);
+        sock.once('secureConnect', () => done(msSince(t0)));
+        sock.once('error', () => done(Infinity));
+        setTimeout(() => done(Infinity), 4000).unref();
+    });
+}
+
+async function rankIps(host, ips) {
+    const scored = await Promise.all(ips.map(async (ip) => ({ ip, ms: await probeIp(host, ip) })));
+    scored.sort((a, b) => a.ms - b.ms);
+    return scored.filter(s => s.ms !== Infinity).map(s => s.ip);
+}
+
 class Conn {
     constructor(pool, index, ip) {
         this.pool = pool;
@@ -89,6 +114,7 @@ class Conn {
                 ' up via ' + (this.ip || host) + ' in ' + msSince(t0).toFixed(1) + 'ms'
             );
             this.startPing();
+            this.warmHpack();
 
         });
 
@@ -225,6 +251,14 @@ export class H2Pool {
             log.info('Resolved ' + this.host + ' -> ' + ips.join(', '));
         } catch (e) {
             log.warn('DNS resolve4(' + this.host + ') failed (' + e.message + '); falling back to hostname connect');
+        }
+
+        if (ips.length > 1) {
+            const ranked = await rankIps(this.host, ips);
+            if (ranked.length) {
+                log.info('IP rank (fastest first): ' + ranked.join(', '));
+                ips = ranked;
+            }
         }
 
         const size = Math.max(1, config.poolSize | 0);
