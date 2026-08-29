@@ -4,6 +4,9 @@
   "private": true,
   "main": "main.mjs",
   "type": "module",
+  "bin": {
+    "sniper": "main.mjs"
+  },
   "engines": {
     "node": ">=20.0.0"
   },

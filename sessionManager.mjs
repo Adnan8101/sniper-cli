@@ -14,10 +14,10 @@ export class SessionManager {
         this.createSession();
     }
 
-    absorbCookies(setCookie) {
-        if (!setCookie) return;
-        const list = Array.isArray(setCookie) ? setCookie : [setCookie];
-        for (const c of list) {
+    absorbCookies(sc) {
+        if (!sc) return;
+        const ls = Array.isArray(sc) ? sc : [sc];
+        for (const c of ls) {
             const kv = c.split(';')[0];
             const i = kv.indexOf('=');
             if (i > 0) this.cookies[kv.slice(0, i).trim()] = kv.slice(i + 1);
@@ -28,14 +28,14 @@ export class SessionManager {
         return Object.entries(this.cookies).map(([k, v]) => `${k}=${v}`).join('; ');
     }
 
-    scheduleReconnect(delayMs = 3000) {
+    scheduleReconnect(ms = 3000) {
         if (this.reconnectTimer) {
             clearTimeout(this.reconnectTimer);
         }
         this.reconnectTimer = setTimeout(() => {
             this.reconnectTimer = null;
             this.createSession();
-        }, delayMs);
+        }, ms);
     }
 
     createSession() {
@@ -54,22 +54,22 @@ export class SessionManager {
             } catch {}
         }
 
-        const targetHost = config.discordHost || "canary.discord.com";
+        const host = config.discordHost || "canary.discord.com";
 
         try {
-            this.session = http2.connect("https://" + targetHost, {
+            this.session = http2.connect("https://" + host, {
                 settings: { enablePush: false },
-                createConnection: (authority) => {
-                    const socket = tls.connect({
-                        host: authority.hostname,
-                        port: authority.port ? Number(authority.port) : 443,
-                        servername: authority.hostname,
+                createConnection: (a) => {
+                    const sock = tls.connect({
+                        host: a.hostname,
+                        port: a.port ? Number(a.port) : 443,
+                        servername: a.hostname,
                         ALPNProtocols: ['h2'],
                         rejectUnauthorized: true,
                         family: 4
                     });
-                    socket.setNoDelay(true);
-                    return socket;
+                    sock.setNoDelay(true);
+                    return sock;
                 }
             });
 
@@ -118,7 +118,7 @@ export class SessionManager {
         }
     }
 
-    async ensureConnected(timeoutMs = 6000) {
+    async ensureConnected(ms = 6000) {
         if (this.session && !this.session.destroyed && !this.session.closed && this.isConnected) {
             return;
         }
@@ -128,12 +128,12 @@ export class SessionManager {
 
         return new Promise((resolve) => {
             const start = Date.now();
-            const check = setInterval(() => {
+            const iv = setInterval(() => {
                 if (this.session && !this.session.destroyed && this.isConnected) {
-                    clearInterval(check);
+                    clearInterval(iv);
                     resolve();
-                } else if (Date.now() - start > timeoutMs) {
-                    clearInterval(check);
+                } else if (Date.now() - start > ms) {
+                    clearInterval(iv);
                     resolve();
                 }
             }, 15);
@@ -143,23 +143,23 @@ export class SessionManager {
     async request(method, path, customHeaders = {}, body = null, isRetry = false) {
         await this.ensureConnected();
 
-        const targetHost = config.discordHost || "canary.discord.com";
-        const requestHeaders = {
+        const host = config.discordHost || "canary.discord.com";
+        const h = {
             ":method": method,
             ":path": path,
-            ":authority": targetHost,
+            ":authority": host,
             ":scheme": "https"
         };
 
         for (const [k, v] of Object.entries(headers)) {
-            requestHeaders[k.toLowerCase()] = v;
+            h[k.toLowerCase()] = v;
         }
         for (const [k, v] of Object.entries(customHeaders)) {
-            requestHeaders[k.toLowerCase()] = v;
+            h[k.toLowerCase()] = v;
         }
 
-        const cookieStr = this.getCookieHeader();
-        if (cookieStr) requestHeaders["cookie"] = cookieStr;
+        const cs = this.getCookieHeader();
+        if (cs) h["cookie"] = cs;
 
         return new Promise((resolve, reject) => {
             if (!this.session || this.session.destroyed || this.session.closed) {
@@ -171,13 +171,13 @@ export class SessionManager {
             }
 
             try {
-                const stream = this.session.request(requestHeaders);
-                const chunks = [];
+                const st = this.session.request(h);
+                const ch = [];
 
-                stream.on("response", respHeaders => this.absorbCookies(respHeaders["set-cookie"]));
-                stream.on("data", chunk => chunks.push(chunk));
-                stream.on("end", () => resolve(Buffer.concat(chunks).toString()));
-                stream.on("error", (err) => {
+                st.on("response", rh => this.absorbCookies(rh["set-cookie"]));
+                st.on("data", c => ch.push(c));
+                st.on("end", () => resolve(Buffer.concat(ch).toString()));
+                st.on("error", (err) => {
                     if (!isRetry && (err.code === 'ECONNRESET' || err.code === 'ERR_HTTP2_INVALID_SESSION' || err.code === 'ERR_HTTP2_GOAWAY_SESSION')) {
                         this.isConnected = false;
                         this.createSession();
@@ -186,8 +186,8 @@ export class SessionManager {
                     reject(err);
                 });
 
-                if (body) stream.end(body);
-                else stream.end();
+                if (body) st.end(body);
+                else st.end();
             } catch (err) {
                 if (!isRetry) {
                     this.isConnected = false;

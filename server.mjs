@@ -113,12 +113,12 @@ app.get('/api/config', (req, res) => ok(res, { config: redactedConfig() }));
 
 app.post('/api/config', (req, res) => {
     try {
-        const before = config.discordToken;
-        const updated = updateConfig(req.body || {});
-        if (req.body && req.body.discordToken && req.body.discordToken !== before) {
+        const prev = config.discordToken;
+        const upd = updateConfig(req.body || {});
+        if (req.body && req.body.discordToken && req.body.discordToken !== prev) {
             connectGateway();
         }
-        ok(res, { config: redactedConfig(updated) });
+        ok(res, { config: redactedConfig(upd) });
     } catch (e) {
         fail(res, 500, e.message);
     }
@@ -130,8 +130,8 @@ app.get('/api/guilds', (req, res) => {
 
 app.post('/api/mfa/refresh', async (req, res) => {
     try {
-        const success = await refreshMfaToken();
-        ok(res, { refreshed: success, mfaStatus: getMfaStatus() });
+        const ok2 = await refreshMfaToken();
+        ok(res, { refreshed: ok2, mfaStatus: getMfaStatus() });
     } catch (e) {
         fail(res, 500, e.message);
     }
@@ -141,8 +141,8 @@ app.post('/api/snipe/manual', async (req, res) => {
     const vanity = normalizeVanity(req.body && req.body.vanity);
     if (!vanity) return fail(res, 400, 'vanity is required');
     try {
-        const result = await claim(vanity, req.body.guildId, 'api');
-        ok(res, { result });
+        const r = await claim(vanity, req.body.guildId, 'api');
+        ok(res, { result: r });
     } catch (e) {
         fail(res, 500, e.message);
     }

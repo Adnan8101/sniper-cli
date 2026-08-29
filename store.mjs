@@ -2,8 +2,8 @@ import mongoose from 'mongoose';
 import config from './config.mjs';
 import { log, colors as C } from './logger.mjs';
 
-let connected = false;
-export function dbReady() { return connected && mongoose.connection.readyState === 1; }
+let conn = false;
+export function dbReady() { return conn && mongoose.connection.readyState === 1; }
 
 const targetSchema = new mongoose.Schema({
     vanity: { type: String, required: true, unique: true, trim: true, lowercase: true },
@@ -25,25 +25,25 @@ const logSchema = new mongoose.Schema({
 export const TargetModel = mongoose.model('Target', targetSchema);
 export const LogModel = mongoose.model('Log', logSchema);
 
-let onClaimed = () => {};
-export function setClaimedHook(fn) { onClaimed = fn; }
+let onHit = () => {};
+export function setClaimedHook(fn) { onHit = fn; }
 
-const history = [];
-const HISTORY_MAX = 500;
+const hist = [];
+const HMAX = 500;
 
-export function recentHistory(n = 50) { return history.slice(-n).reverse(); }
+export function recentHistory(n = 50) { return hist.slice(-n).reverse(); }
 
-function push(entry) {
-    history.push(entry);
-    if (history.length > HISTORY_MAX) history.shift();
+function add(e) {
+    hist.push(e);
+    if (hist.length > HMAX) hist.shift();
 }
 
 export function recordSnipe(type, vanity, status, details, elapsedTime, claimed = false) {
-    const entry = { type, vanity, status, details, elapsedTime, timestamp: new Date() };
-    push(entry);
-    if (claimed) { try { onClaimed(vanity); } catch {} }
+    const e = { type, vanity, status, details, elapsedTime, timestamp: new Date() };
+    add(e);
+    if (claimed) { try { onHit(vanity); } catch {} }
     if (!dbReady()) return;
-    LogModel.create(entry).catch(() => {});
+    LogModel.create(e).catch(() => {});
     if (claimed) {
         TargetModel.updateOne({ vanity }, { $set: { status: 'CLAIMED', claimedAt: new Date() } })
             .catch(() => {});
@@ -51,10 +51,10 @@ export function recordSnipe(type, vanity, status, details, elapsedTime, claimed 
 }
 
 export function recordEvent(type, status, details) {
-    const entry = { type, vanity: '', status, details, elapsedTime: 0, timestamp: new Date() };
-    push(entry);
+    const e = { type, vanity: '', status, details, elapsedTime: 0, timestamp: new Date() };
+    add(e);
     if (!dbReady()) return;
-    LogModel.create(entry).catch(() => {});
+    LogModel.create(e).catch(() => {});
 }
 
 export async function fetchLogs(limit = 50) {
@@ -78,19 +78,19 @@ export async function connectDB() {
             serverSelectionTimeoutMS: 5000,
             maxPoolSize: 5
         });
-        connected = true;
+        conn = true;
         mongoose.connection.on('disconnected', () => {
-            connected = false;
+            conn = false;
             log.warn('MongoDB disconnected -- continuing without persistence');
         });
         mongoose.connection.on('reconnected', () => {
-            connected = true;
+            conn = true;
             log.info('MongoDB reconnected');
         });
         log.info(C.green + 'MongoDB connected' + C.reset);
         return true;
     } catch (err) {
-        connected = false;
+        conn = false;
         log.warn('MongoDB unavailable (' + err.message + ') -- continuing without persistence');
         return false;
     }

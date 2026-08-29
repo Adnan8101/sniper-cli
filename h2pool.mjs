@@ -52,7 +52,7 @@ class Conn {
                 maxSessionMemory: 32,
 
                 createConnection: () => {
-                    const socket = tls.connect({
+                    const sock = tls.connect({
 
                         host: this.ip || host,
                         servername: host,
@@ -66,9 +66,9 @@ class Conn {
 
                         autoSelectFamily: false
                     });
-                    socket.setNoDelay(true);
-                    socket.on('session', (s) => { this.tlsTicket = s; });
-                    return socket;
+                    sock.setNoDelay(true);
+                    sock.on('session', (s) => { this.tlsTicket = s; });
+                    return sock;
                 }
             });
         } catch (e) {
@@ -115,17 +115,17 @@ class Conn {
 
     warmHpack() {
         try {
-            const warmHeaders = Object.assign({}, staticHeaders, pageHeaders('/channels/@me'), {
+            const h = Object.assign({}, staticHeaders, pageHeaders('/channels/@me'), {
                 [HTTP2_HEADER_METHOD]: 'GET',
                 [HTTP2_HEADER_PATH]: '/api/' + config.apiVersion + '/users/@me',
                 [HTTP2_HEADER_AUTHORITY]: this.pool.host,
                 [HTTP2_HEADER_SCHEME]: 'https'
             });
-            const cookie = this.pool.cookieHeader();
-            if (cookie) warmHeaders.cookie = cookie;
-            const req = this.session.request(warmHeaders);
-            req.on('response', (h) => {
-                if (h[':status'] === 401) {
+            const ck = this.pool.cookieHeader();
+            if (ck) h.cookie = ck;
+            const req = this.session.request(h);
+            req.on('response', (rh) => {
+                if (rh[':status'] === 401) {
                     log.warn('[pool#' + this.index + '] warm-up got 401 -- the Discord token looks invalid or expired');
                 }
             });
@@ -164,11 +164,11 @@ class Conn {
         this.pingTimer.unref();
     }
 
-    logAttemptFailure(message) {
+    logAttemptFailure(msg) {
         this.failedAttempts++;
         const n = this.failedAttempts;
         if (n <= 3 || n % 10 === 0) {
-            log.warn('[pool#' + this.index + '] ' + message +
+            log.warn('[pool#' + this.index + '] ' + msg +
                 (n > 1 ? ' (attempt ' + n + ', still failing)' : ''));
         }
     }
@@ -185,12 +185,12 @@ class Conn {
 
     scheduleReconnect() {
         if (this.destroyed || this.reconnectTimer) return;
-        const delay = this.backoff;
+        const d = this.backoff;
         this.backoff = Math.min(this.backoff * 2, 15000);
         this.reconnectTimer = setTimeout(() => {
             this.reconnectTimer = null;
             this.connect();
-        }, delay);
+        }, d);
         this.reconnectTimer.unref();
     }
 
@@ -245,23 +245,23 @@ export class H2Pool {
         return out;
     }
 
-    waitReady(timeoutMs = 8000) {
+    waitReady(ms = 8000) {
         if (this.readyConns().length) return Promise.resolve(true);
         return new Promise((resolve) => {
             const start = Date.now();
             const iv = setInterval(() => {
                 if (this.readyConns().length) { clearInterval(iv); resolve(true); }
-                else if (Date.now() - start > timeoutMs) { clearInterval(iv); resolve(false); }
+                else if (Date.now() - start > ms) { clearInterval(iv); resolve(false); }
             }, 5);
             iv.unref();
         });
     }
 
-    absorbCookies(setCookie) {
-        if (!setCookie) return;
-        const list = Array.isArray(setCookie) ? setCookie : [setCookie];
-        for (const entry of list) {
-            const kv = entry.split(';')[0];
+    absorbCookies(sc) {
+        if (!sc) return;
+        const ls = Array.isArray(sc) ? sc : [sc];
+        for (const e of ls) {
+            const kv = e.split(';')[0];
             const i = kv.indexOf('=');
             if (i > 0) this.cookies.set(kv.slice(0, i).trim(), kv.slice(i + 1));
         }
@@ -290,59 +290,59 @@ export class H2Pool {
         }
     }
 
-    dispatchOn(conn, prebuiltHeaders, body) {
+    dispatchOn(conn, ph, body) {
         const t0 = now();
         let tHeaders = null;
 
-        const cookie = this.cookieHeader();
-        const outHeaders = cookie ? Object.assign({}, prebuiltHeaders, { cookie }) : prebuiltHeaders;
-        const stream = conn.session.request(outHeaders, { endStream: false });
-        if (body) stream.end(body); else stream.end();
+        const ck = this.cookieHeader();
+        const oh = ck ? Object.assign({}, ph, { cookie: ck }) : ph;
+        const st = conn.session.request(oh, { endStream: false });
+        if (body) st.end(body); else st.end();
 
         return new Promise((resolve, reject) => {
-            const chunks = [];
+            const ch = [];
             let status = 0;
-            let respHeaders = null;
+            let rh = null;
 
-            stream.on('response', (h) => {
+            st.on('response', (h) => {
                 tHeaders = now();
                 status = h[':status'];
-                respHeaders = h;
+                rh = h;
                 this.captureRateLimit(h);
                 this.absorbCookies(h['set-cookie']);
             });
-            stream.on('data', (c) => chunks.push(c));
-            stream.on('end', () => {
+            st.on('data', (c) => ch.push(c));
+            st.on('end', () => {
                 resolve({
                     status,
-                    headers: respHeaders,
-                    body: chunks.length === 1 ? chunks[0].toString() : Buffer.concat(chunks).toString(),
+                    headers: rh,
+                    body: ch.length === 1 ? ch[0].toString() : Buffer.concat(ch).toString(),
                     conn: conn.index,
                     ttfbMs: tHeaders ? Number(tHeaders - t0) / NS_PER_MS : null,
                     totalMs: Number(now() - t0) / NS_PER_MS
                 });
             });
-            stream.on('error', (err) => {
+            st.on('error', (err) => {
                 conn.ready = false;
                 conn.scheduleReconnect();
                 reject(err);
             });
-            stream.setTimeout(15000, () => {
-                try { stream.close(http2.constants.NGHTTP2_CANCEL); } catch {}
+            st.setTimeout(15000, () => {
+                try { st.close(http2.constants.NGHTTP2_CANCEL); } catch {}
                 reject(new Error('stream timeout'));
             });
         });
     }
 
-    salvo(prebuiltHeaders, body, count) {
-        const n0 = count == null ? config.salvoSize : count;
+    salvo(ph, body, cnt) {
+        const n0 = cnt == null ? config.salvoSize : cnt;
         const conns = this.readyConns();
         if (!conns.length) return { promises: [], conns: [] };
         const n = Math.min(Math.max(1, n0), conns.length);
         const promises = [];
         for (let i = 0; i < n; i++) {
             try {
-                promises.push(this.dispatchOn(conns[i], prebuiltHeaders, body));
+                promises.push(this.dispatchOn(conns[i], ph, body));
             } catch (e) {
                 promises.push(Promise.reject(e));
             }

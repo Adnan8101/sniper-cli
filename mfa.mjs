@@ -3,46 +3,46 @@ import { sessionManager } from './sessionManager.mjs';
 import { log, colors } from './logger.mjs';
 import { recordEvent } from './store.mjs';
 
-let mfaToken = null;
-let savedTicket = null;
-let lastRefresh = null;
-let status = 'IDLE';
-let consecutiveFailures = 0;
+let tok = null;
+let tix = null;
+let lastRef = null;
+let st = 'IDLE';
+let fails = 0;
 
-const tokenListeners = new Set();
+const subs = new Set();
 
-export function getMfaToken() { return mfaToken; }
-export function onMfaTokenChange(fn) { tokenListeners.add(fn); return () => tokenListeners.delete(fn); }
+export function getMfaToken() { return tok; }
+export function onMfaTokenChange(fn) { subs.add(fn); return () => subs.delete(fn); }
 
-export function setMfaToken(token) {
-    if (token === mfaToken) return;
-    mfaToken = token;
-    for (const fn of tokenListeners) { try { fn(token); } catch {} }
+export function setMfaToken(t) {
+    if (t === tok) return;
+    tok = t;
+    for (const fn of subs) { try { fn(t); } catch {} }
 }
 
-export function setSavedTicket(ticket) {
-    savedTicket = ticket;
+export function setSavedTicket(t) {
+    tix = t;
 }
 
-export function getSavedTicket() { return savedTicket; }
+export function getSavedTicket() { return tix; }
 
 export function getMfaStatus() {
     return {
-        ready: status === 'READY' || status === 'NOT_REQUIRED' || !!mfaToken,
-        hasToken: !!mfaToken,
-        status,
-        lastRefresh,
-        consecutiveFailures
+        ready: st === 'READY' || st === 'NOT_REQUIRED' || !!tok,
+        hasToken: !!tok,
+        status: st,
+        lastRefresh: lastRef,
+        consecutiveFailures: fails
     };
 }
 
-function parse(text) {
-    if (!text || typeof text !== 'string') return null;
-    try { return JSON.parse(text); } catch { return null; }
+function parse(s) {
+    if (!s || typeof s !== 'string') return null;
+    try { return JSON.parse(s); } catch { return null; }
 }
 
-function explainMfaCode(data) {
-    switch (data?.code) {
+function explainMfaCode(d) {
+    switch (d?.code) {
         case 60008:
             return 'Discord returned 60008 "Password does not match" at /mfa/finish. The route/payload ' +
                 'is correct; this code means the password sent does NOT match the account\'s CURRENT ' +
@@ -52,7 +52,7 @@ function explainMfaCode(data) {
         case 60003:
             return 'Two-factor is required but no ticket was returned.';
         default:
-            return data?.message || 'Unknown MFA error';
+            return d?.message || 'Unknown MFA error';
     }
 }
 
@@ -68,7 +68,7 @@ async function authenticateWithPassword() {
 
     try {
         log.info('No active token found; logging in with email/password...');
-        const response = await sessionManager.request(
+        const r = await sessionManager.request(
             'POST',
             '/api/' + (config.apiVersion || 'v9') + '/auth/login',
             {
@@ -85,19 +85,19 @@ async function authenticateWithPassword() {
                 gift_code_sku_id: null
             })
         );
-        const data = parse(response);
-        if (!data) {
-            if (response?.includes('1015')) {
+        const d = parse(r);
+        if (!d) {
+            if (r?.includes('1015')) {
                 log.error('Discord login blocked by Cloudflare (Error 1015 rate limit).');
             }
             return false;
         }
-        if (!data.token) {
-            log.error('Login failed: ' + (data.message || 'No token returned'));
+        if (!d.token) {
+            log.error('Login failed: ' + (d.message || 'No token returned'));
             return false;
         }
 
-        config.discordToken = data.token;
+        config.discordToken = d.token;
         rebuildHeaders();
         log.info(colors.green('Successfully acquired token from login.'));
         return true;
@@ -107,25 +107,25 @@ async function authenticateWithPassword() {
     }
 }
 
-export function buildMfaPayload(methods = []) {
-    const offered = new Set(methods.map(m => m.type));
-    if (config.password && (offered.has('password') || offered.size === 0)) {
+export function buildMfaPayload(ms = []) {
+    const has = new Set(ms.map(m => m.type));
+    if (config.password && (has.has('password') || has.size === 0)) {
         return { mfa_type: 'password', data: config.password };
     }
     return null;
 }
 
-export async function solveMfa(ticket, methods = []) {
-    savedTicket = ticket;
-    const payload = buildMfaPayload(methods);
-    if (!payload) {
+export async function solveMfa(tk, ms = []) {
+    tix = tk;
+    const pl = buildMfaPayload(ms);
+    if (!pl) {
         log.error('No usable MFA credential configured (need password in config.json).');
         return null;
     }
     try {
         const host = config.discordHost || 'canary.discord.com';
         const v = config.apiVersion || 'v9';
-        const response = await sessionManager.request(
+        const r = await sessionManager.request(
             'POST',
             `/api/${v}/mfa/finish`,
             {
@@ -133,18 +133,18 @@ export async function solveMfa(ticket, methods = []) {
                 'Origin': 'https://' + host,
                 'Referer': 'https://' + host + '/login'
             },
-            JSON.stringify({ ticket, ...payload })
+            JSON.stringify({ ticket: tk, ...pl })
         );
-        const mfaData = parse(response);
-        if (!mfaData) {
-            log.error('MFA finish returned non-JSON response: ' + response?.slice(0, 100));
+        const d = parse(r);
+        if (!d) {
+            log.error('MFA finish returned non-JSON response: ' + r?.slice(0, 100));
             return null;
         }
-        if (mfaData.token) {
-            log.info(`${colors.green}MFA solved via "${payload.mfa_type}" method.${colors.reset}`);
-            return mfaData.token;
+        if (d.token) {
+            log.info(`${colors.green}MFA solved via "${pl.mfa_type}" method.${colors.reset}`);
+            return d.token;
         }
-        log.error(`${colors.red}MFA solve failed (${payload.mfa_type}): ${explainMfaCode(mfaData)}${colors.reset}`);
+        log.error(`${colors.red}MFA solve failed (${pl.mfa_type}): ${explainMfaCode(d)}${colors.reset}`);
         return null;
     } catch (e) {
         log.error('MFA solve error: ' + (e.message || e));
@@ -155,64 +155,64 @@ export async function solveMfa(ticket, methods = []) {
 export async function refreshMfaToken() {
     if (!config.guildId) {
         log.warn('guildId not configured -- skipping MFA refresh');
-        status = 'ERROR';
+        st = 'ERROR';
         return false;
     }
     try {
         log.info('MFA Token refreshing...');
         await authenticateWithPassword();
-        status = 'REFRESHING';
+        st = 'REFRESHING';
 
         const host = config.discordHost || 'canary.discord.com';
         const v = config.apiVersion || 'v9';
-        const initialResponse = await sessionManager.request("PATCH", `/api/${v}/guilds/${config.guildId}/vanity-url`);
-        const data = parse(initialResponse);
+        const r0 = await sessionManager.request("PATCH", `/api/${v}/guilds/${config.guildId}/vanity-url`);
+        const d = parse(r0);
 
-        if (!data) {
-            if (initialResponse?.includes('1015')) {
+        if (!d) {
+            if (r0?.includes('1015')) {
                 log.error(`${colors.red}[CLOUDFLARE 1015] Rate limited by Cloudflare during MFA refresh.${colors.reset}`);
             } else {
-                log.error(`${colors.red}MFA refresh non-JSON response: ${initialResponse?.slice(0, 100)}${colors.reset}`);
+                log.error(`${colors.red}MFA refresh non-JSON response: ${r0?.slice(0, 100)}${colors.reset}`);
             }
-            status = 'ERROR';
-            consecutiveFailures++;
+            st = 'ERROR';
+            fails++;
             return false;
         }
 
-        if (data.code === 60003) {
-            savedTicket = data.mfa.ticket;
-            log.info(`${colors.yellow}MFA required. Methods offered: ${JSON.stringify(data.mfa.methods)}. Solving...${colors.reset}`);
-            const token = await solveMfa(savedTicket, data.mfa?.methods || []);
-            if (token) {
-                setMfaToken(token);
-                lastRefresh = new Date();
-                status = 'READY';
-                consecutiveFailures = 0;
+        if (d.code === 60003) {
+            tix = d.mfa.ticket;
+            log.info(`${colors.yellow}MFA required. Methods offered: ${JSON.stringify(d.mfa.methods)}. Solving...${colors.reset}`);
+            const tk = await solveMfa(tix, d.mfa?.methods || []);
+            if (tk) {
+                setMfaToken(tk);
+                lastRef = new Date();
+                st = 'READY';
+                fails = 0;
                 log.info(`${colors.green}MFA is fixed!${colors.reset}`);
                 recordEvent('MFA_REFRESH', 'SUCCESS', { message: 'token solved and cached' });
                 return true;
             } else {
-                status = 'FAILED';
-                consecutiveFailures++;
-                recordEvent('MFA_REFRESH', 'FAILED', { message: 'MFA solve returned no token', methods: data.mfa?.methods, consecutiveFailures });
+                st = 'FAILED';
+                fails++;
+                recordEvent('MFA_REFRESH', 'FAILED', { message: 'MFA solve returned no token', methods: d.mfa?.methods, consecutiveFailures: fails });
                 return false;
             }
-        } else if (data.code === 0 && typeof data.message === 'string' && /unauthorized/i.test(data.message)) {
-            status = 'ERROR';
-            consecutiveFailures++;
-            log.error(`${colors.red}MFA request error: ${JSON.stringify(data)}${colors.reset}`);
+        } else if (d.code === 0 && typeof d.message === 'string' && /unauthorized/i.test(d.message)) {
+            st = 'ERROR';
+            fails++;
+            log.error(`${colors.red}MFA request error: ${JSON.stringify(d)}${colors.reset}`);
             return false;
         } else {
-            status = 'READY';
-            lastRefresh = new Date();
-            consecutiveFailures = 0;
+            st = 'READY';
+            lastRef = new Date();
+            fails = 0;
             log.info(`${colors.green}MFA not required, ready.${colors.reset}`);
             return true;
         }
-    } catch (error) {
-        status = 'ERROR';
-        consecutiveFailures++;
-        log.error('MFA refresh error: ' + (error.message || error));
+    } catch (e) {
+        st = 'ERROR';
+        fails++;
+        log.error('MFA refresh error: ' + (e.message || e));
         return false;
     }
 }

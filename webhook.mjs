@@ -7,18 +7,18 @@ export function notifyWebhook(vanity, data, timing = {}) {
     const url = config.webhook;
     if (!url || PLACEHOLDER.test(url)) return;
 
-    const fields = [
+    const fx = [
         { name: 'vanity', value: '`discord.gg/' + vanity + '`', inline: true },
         { name: 'round trip', value: '`' + fmt(timing.roundTripMs) + '`', inline: true }
     ];
     if (timing.detectToWireMs != null) {
-        fields.push({ name: 'detect → wire', value: '`' + fmt(timing.detectToWireMs) + '`', inline: true });
+        fx.push({ name: 'detect → wire', value: '`' + fmt(timing.detectToWireMs) + '`', inline: true });
     }
     if (timing.ttfbMs != null) {
-        fields.push({ name: 'ttfb', value: '`' + fmt(timing.ttfbMs) + '`', inline: true });
+        fx.push({ name: 'ttfb', value: '`' + fmt(timing.ttfbMs) + '`', inline: true });
     }
     if (timing.source) {
-        fields.push({ name: 'trigger', value: '`' + timing.source + '`', inline: true });
+        fx.push({ name: 'trigger', value: '`' + timing.source + '`', inline: true });
     }
 
     const body = {
@@ -28,7 +28,7 @@ export function notifyWebhook(vanity, data, timing = {}) {
             title: 'Vanity claimed',
             description: '```json\n' + JSON.stringify(data).slice(0, 1800) + '\n```',
             color: 0x2ecc71,
-            fields,
+            fields: fx,
             timestamp: new Date().toISOString()
         }]
     };

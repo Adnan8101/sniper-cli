@@ -11,31 +11,31 @@ const LEVEL_COLOR = {
     trace: C.gray, debug: C.gray, info: C.cyan, warn: C.yellow, error: C.red
 };
 
-let minLevel = LEVELS[process.env.LOG_LEVEL] ?? LEVELS.info;
-let logFile = process.env.LOG_FILE || null;
+let cur = LEVELS[process.env.LOG_LEVEL] ?? LEVELS.info;
+let lf = process.env.LOG_FILE || null;
 
-const pending = [];
-let flushScheduled = false;
+const buf = [];
+let fq = false;
 
-const listeners = new Set();
-const RING_MAX = 500;
+const subs = new Set();
+const RMAX = 500;
 const ring = [];
 
-function scheduleFlush() {
-    if (flushScheduled) return;
-    flushScheduled = true;
+function flush() {
+    if (fq) return;
+    fq = true;
 
     setImmediate(drain);
 }
 
 function drain() {
-    flushScheduled = false;
-    if (pending.length === 0) return;
-    const batch = pending.join('');
-    pending.length = 0;
-    process.stdout.write(batch);
-    if (logFile) {
-        appendFile(logFile, batch.replace(/\x1b\[[0-9;]*m/g, ''), () => { });
+    fq = false;
+    if (buf.length === 0) return;
+    const out = buf.join('');
+    buf.length = 0;
+    process.stdout.write(out);
+    if (lf) {
+        appendFile(lf, out.replace(/\x1b\[[0-9;]*m/g, ''), () => { });
     }
 }
 
@@ -44,23 +44,23 @@ function ts() {
     return d.toISOString().slice(11, 23);
 }
 
-function emit(level, msg, meta) {
-    if (LEVELS[level] < minLevel) return;
-    const color = LEVEL_COLOR[level] || '';
-    pending.push(
-        `${C.gray}${ts()}${C.reset} ${color}${level.toUpperCase().padEnd(5)}${C.reset} ${msg}\n`
+function emit(lv, msg, meta) {
+    if (LEVELS[lv] < cur) return;
+    const col = LEVEL_COLOR[lv] || '';
+    buf.push(
+        `${C.gray}${ts()}${C.reset} ${col}${lv.toUpperCase().padEnd(5)}${C.reset} ${msg}\n`
     );
-    scheduleFlush();
+    flush();
 
-    const record = { t: Date.now(), level, msg: stripAnsi(msg), meta };
-    ring.push(record);
-    if (ring.length > RING_MAX) ring.shift();
-    if (listeners.size) {
-        for (const fn of listeners) { try { fn(record); } catch { } }
+    const rec = { t: Date.now(), level: lv, msg: strip(msg), meta };
+    ring.push(rec);
+    if (ring.length > RMAX) ring.shift();
+    if (subs.size) {
+        for (const fn of subs) { try { fn(rec); } catch { } }
     }
 }
 
-function stripAnsi(s) {
+function strip(s) {
     return typeof s === 'string' ? s.replace(/\x1b\[[0-9;]*m/g, '') : s;
 }
 
@@ -71,24 +71,24 @@ export const log = {
     warn: (m, meta) => emit('warn', m, meta),
     error: (m, meta) => emit('error', m, meta),
 
-    hot(str) {
-        pending.push(str);
-        scheduleFlush();
+    hot(s) {
+        buf.push(s);
+        flush();
     },
 
     flushSync() {
-        if (pending.length === 0) return;
-        const batch = pending.join('');
-        pending.length = 0;
-        try { process.stdout.write(batch); } catch { }
+        if (buf.length === 0) return;
+        const out = buf.join('');
+        buf.length = 0;
+        try { process.stdout.write(out); } catch { }
     },
 
-    setLevel(name) {
-        if (LEVELS[name] != null) minLevel = LEVELS[name];
+    setLevel(n) {
+        if (LEVELS[n] != null) cur = LEVELS[n];
     },
-    setFile(path) { logFile = path; },
+    setFile(p) { lf = p; },
     recent(n = 100) { return ring.slice(-n); },
-    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); }
+    subscribe(fn) { subs.add(fn); return () => subs.delete(fn); }
 };
 
 export { C as colors };

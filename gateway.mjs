@@ -81,11 +81,11 @@ export function connectGateway() {
         ws = null;
     }
 
-    const canResume = !!(sessionId && lastSequence !== null);
-    const base = canResume && resumeUrl ? resumeUrl : (config.gatewayUrl || 'wss://gateway.discord.gg');
+    const cr = !!(sessionId && lastSequence !== null);
+    const base = cr && resumeUrl ? resumeUrl : (config.gatewayUrl || 'wss://gateway.discord.gg');
     const url = base + (base.indexOf('?') === -1 ? '?' : '&') + 'v=10&encoding=json';
 
-    log.info('Gateway connecting' + (canResume ? ' (RESUME)' : ' (IDENTIFY)') + ' -> ' + base);
+    log.info('Gateway connecting' + (cr ? ' (RESUME)' : ' (IDENTIFY)') + ' -> ' + base);
 
     ws = new WebSocket(url, {
         headers: {
@@ -171,7 +171,7 @@ function resume() {
     send({ op: 6, d: { token: config.discordToken, session_id: sessionId, seq: lastSequence } });
 }
 
-function startHeartbeat(intervalMs) {
+function startHeartbeat(ms) {
     clearInterval(heartbeatTimer);
     awaitingAck = false;
     let sentAt = 0n;
@@ -190,12 +190,12 @@ function startHeartbeat(intervalMs) {
         send({ op: 1, d: lastSequence });
     };
 
-    const firstDelay = Math.floor(intervalMs * Math.random());
+    const fd = Math.floor(ms * Math.random());
     setTimeout(() => {
         beat();
-        heartbeatTimer = setInterval(beat, intervalMs);
+        heartbeatTimer = setInterval(beat, ms);
         heartbeatTimer.unref();
-    }, firstDelay).unref();
+    }, fd).unref();
 
     onAck = () => {
         awaitingAck = false;
@@ -232,9 +232,9 @@ function onMessage(data) {
             onAck();
             return;
         case 10: {
-            let hello;
-            try { hello = JSON.parse(buf.toString()); } catch { return; }
-            const interval = hello.d.heartbeat_interval;
+            let pl;
+            try { pl = JSON.parse(buf.toString()); } catch { return; }
+            const interval = pl.d.heartbeat_interval;
             log.info('Gateway hello, heartbeat every ' + interval + 'ms');
             startHeartbeat(interval);
             if (sessionId && lastSequence !== null) resume(); else identify();
@@ -248,10 +248,10 @@ function onMessage(data) {
             try { ws.close(4000, 'reconnect'); } catch { }
             return;
         case 9: {
-            let payload = false;
-            try { payload = JSON.parse(buf.toString()).d; } catch { }
-            log.warn('Invalid session (op 9), resumable=' + payload);
-            if (!payload) { sessionId = null; lastSequence = null; }
+            let pl = false;
+            try { pl = JSON.parse(buf.toString()).d; } catch { }
+            log.warn('Invalid session (op 9), resumable=' + pl);
+            if (!pl) { sessionId = null; lastSequence = null; }
 
             setTimeout(() => {
                 if (sessionId && lastSequence !== null) resume(); else identify();
@@ -265,18 +265,18 @@ function onMessage(data) {
 
 function onGuildUpdate(buf) {
     const tDetect = now();
-    const newVanity = vanityFrom(buf);
+    const nv = vanityFrom(buf);
 
-    let hitGuild = null;
+    let hg = null;
     for (const gid of trackedGuildIds) {
-        if (buf.indexOf(gid) !== -1) { hitGuild = gid; break; }
+        if (buf.indexOf(gid) !== -1) { hg = gid; break; }
     }
 
-    const isOwnGuild = hitGuild !== null && hitGuild === String(config.guildId);
+    const own = hg !== null && hg === String(config.guildId);
 
-    if (hitGuild && !isOwnGuild) {
-        const known = guildVanity.get(hitGuild);
-        if (known && known !== newVanity) {
+    if (hg && !own) {
+        const known = guildVanity.get(hg);
+        if (known && known !== nv) {
             const target = targets.get(known);
             if (target && target.status === 'MONITORING' && !onCooldown(known)) {
                 markFired(known);
@@ -284,13 +284,13 @@ function onGuildUpdate(buf) {
                 fireSync(getPrepared(known, config.guildId), tDetect, 'gateway');
             }
         }
-        noteGuildVanity(hitGuild, newVanity === undefined ? null : newVanity);
+        noteGuildVanity(hg, nv === undefined ? null : nv);
     }
 
     setImmediate(() => {
-        let payload;
-        try { payload = JSON.parse(buf.toString()); } catch { return; }
-        const d = payload.d || {};
+        let pl;
+        try { pl = JSON.parse(buf.toString()); } catch { return; }
+        const d = pl.d || {};
         const gid = String(d.guild_id || d.id || '');
         if (!gid) return;
         const v = d.vanity_url_code == null ? null : d.vanity_url_code;
@@ -302,24 +302,24 @@ function onGuildUpdate(buf) {
 }
 
 function onReady(buf) {
-    let payload;
-    try { payload = JSON.parse(buf.toString()); } catch (e) {
+    let pl;
+    try { pl = JSON.parse(buf.toString()); } catch (e) {
         log.error('Failed to parse READY: ' + e.message);
         return;
     }
-    const d = payload.d || {};
+    const d = pl.d || {};
     sessionId = d.session_id || null;
     resumeUrl = d.resume_gateway_url || null;
     identifiedAt = new Date();
 
-    let withVanity = 0;
+    let wv = 0;
     for (const g of d.guilds || []) {
-        if (g.vanity_url_code) { noteGuildVanity(String(g.id), g.vanity_url_code); withVanity++; }
+        if (g.vanity_url_code) { noteGuildVanity(String(g.id), g.vanity_url_code); wv++; }
     }
     log.info(C.green + 'Gateway READY' + C.reset + ' as ' +
         ((d.user && d.user.username) || 'unknown') +
-        ' -- ' + (d.guilds || []).length + ' guilds, ' + withVanity + ' with a vanity');
-    recordEvent('GATEWAY_READY', 'SUCCESS', { guilds: (d.guilds || []).length, withVanity });
+        ' -- ' + (d.guilds || []).length + ' guilds, ' + wv + ' with a vanity');
+    recordEvent('GATEWAY_READY', 'SUCCESS', { guilds: (d.guilds || []).length, withVanity: wv });
 }
 
 const lastFired = new Map();

@@ -195,3 +195,58 @@ async function interpret(rec, resp, timing, salvoCount) {
 export function claim(vanity, guildId, source = 'manual') {
     return fireSync(getPrepared(vanity, guildId), now(), source);
 }
+
+export function snipeLoop(vanity, guildId, opts = {}) {
+    const { onAttempt, signal } = opts;
+    const rec = getPrepared(vanity, guildId);
+    const maxInFlight = Math.max(1, config.salvoSize);
+    const tStart = now();
+
+    return new Promise((resolve) => {
+        let attempts = 0;
+        let inFlight = 0;
+        let done = false;
+        let pausedUntil = 0;
+
+        function finish(result) {
+            if (done) return;
+            done = true;
+            resolve({ ...result, attempts, loopMs: round(Number(now() - tStart) / NS_PER_MS) });
+        }
+
+        function schedule(delayMs) {
+            if (done) return;
+            if (delayMs > 0) setTimeout(tick, delayMs);
+            else setImmediate(tick);
+        }
+
+        function tick() {
+            if (done) return;
+            if (signal && signal.aborted) { finish({ success: false, vanity, error: 'aborted' }); return; }
+
+            const wait = pausedUntil - Date.now();
+            if (wait > 0) { schedule(wait); return; }
+
+            if (inFlight >= maxInFlight) { schedule(0); return; }
+
+            inFlight++;
+            attempts++;
+            const n = attempts;
+            fireSync(rec, null, 'loop')
+                .then((r) => {
+                    inFlight--;
+                    if (onAttempt) { try { onAttempt(r, n); } catch { } }
+                    if (r.success) { finish(r); return; }
+                    if (r.error === 'rate_limited') {
+                        pausedUntil = Date.now() + Math.ceil((r.retryAfter || 1) * 1000);
+                    }
+                    schedule(0);
+                })
+                .catch(() => { inFlight--; schedule(0); });
+
+            schedule(0);
+        }
+
+        tick();
+    });
+}

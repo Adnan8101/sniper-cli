@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { log } from './logger.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const CONFIG_PATH = path.join(HERE, 'config.json');
+const CPATH = path.join(HERE, 'config.json');
 
 const DEFAULTS = {
 
@@ -32,60 +32,60 @@ const DEFAULTS = {
     snipeCooldownMs: 3000
 };
 
-function readFileConfig() {
+function readCfg() {
     try {
 
-        const raw = fs.readFileSync(CONFIG_PATH, 'utf-8').replace(/^﻿/, '');
+        const raw = fs.readFileSync(CPATH, 'utf-8').replace(/^﻿/, '');
         return JSON.parse(raw);
-    } catch (err) {
-        if (err.code === 'ENOENT') log.warn('config.json not found -- using defaults');
-        else log.error('config.json is not valid JSON (' + err.message + ') -- using defaults');
+    } catch (e) {
+        if (e.code === 'ENOENT') log.warn('config.json not found -- using defaults');
+        else log.error('config.json is not valid JSON (' + e.message + ') -- using defaults');
         return {};
     }
 }
 
-export const config = { ...DEFAULTS, ...readFileConfig() };
+export const config = { ...DEFAULTS, ...readCfg() };
 
 log.setLevel(config.logLevel);
 
-const watchers = new Set();
-export function onConfigChange(fn) { watchers.add(fn); return () => watchers.delete(fn); }
+const subs = new Set();
+export function onConfigChange(fn) { subs.add(fn); return () => subs.delete(fn); }
 
-export let headers = buildHeaders();
+export let headers = mkHeaders();
 
-function userAgent() {
+function ua() {
     return 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0';
 }
 
-function buildHeaders() {
+function mkHeaders() {
 
     return {
-        'user-agent': userAgent(),
+        'user-agent': ua(),
         'authorization': config.discordToken,
         'content-type': 'application/json',
 
         'accept-encoding': 'identity',
-        'x-super-properties': superProperties()
+        'x-super-properties': sprops()
     };
 }
 
-export function pageHeaders(path) {
+export function pageHeaders(p) {
     return {
         'accept': '*/*',
         'accept-language': 'en-US,en;q=0.9',
         'origin': 'https://' + config.discordHost,
-        'referer': 'https://' + config.discordHost + path
+        'referer': 'https://' + config.discordHost + p
     };
 }
 
-function superProperties() {
+function sprops() {
 
     return Buffer.from(JSON.stringify({
         os: 'Windows',
         browser: 'Firefox',
         device: '',
         system_locale: 'tr-TR',
-        browser_user_agent: userAgent(),
+        browser_user_agent: ua(),
         browser_version: '133.0',
         os_version: '10',
         referrer: 'https://www.google.com/',
@@ -101,31 +101,31 @@ function superProperties() {
 }
 
 export function rebuildHeaders() {
-    headers = buildHeaders();
+    headers = mkHeaders();
     return headers;
 }
 
-export function updateConfig(newValues = {}) {
-    const changed = [];
-    for (const [k, v] of Object.entries(newValues)) {
+export function updateConfig(nv = {}) {
+    const ch = [];
+    for (const [k, v] of Object.entries(nv)) {
         if (!(k in DEFAULTS)) continue;
-        if (config[k] !== v) { config[k] = v; changed.push(k); }
+        if (config[k] !== v) { config[k] = v; ch.push(k); }
     }
-    if (!changed.length) return config;
+    if (!ch.length) return config;
 
     rebuildHeaders();
-    if (changed.includes('logLevel')) log.setLevel(config.logLevel);
+    if (ch.includes('logLevel')) log.setLevel(config.logLevel);
 
-    fs.writeFile(CONFIG_PATH, JSON.stringify(config, null, 2) + '\n', 'utf-8', (e) => {
+    fs.writeFile(CPATH, JSON.stringify(config, null, 2) + '\n', 'utf-8', (e) => {
         if (e) log.error('Failed writing config.json: ' + e.message);
     });
 
-    for (const fn of watchers) { try { fn(config, changed); } catch { } }
+    for (const fn of subs) { try { fn(config, ch); } catch { } }
     return config;
 }
 
-export function vanityPath(guildId) {
-    return '/api/' + config.apiVersion + '/guilds/' + guildId + '/vanity-url';
+export function vanityPath(gid) {
+    return '/api/' + config.apiVersion + '/guilds/' + gid + '/vanity-url';
 }
 
 export function redactedConfig() {

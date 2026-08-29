@@ -56,8 +56,8 @@ export function addTarget({ vanity, guildId }) {
     return rec;
 }
 
-export function removeTarget(vanityOrId) {
-    const v = normalizeVanity(vanityOrId);
+export function removeTarget(x) {
+    const v = normalizeVanity(x);
     const rec = targets.get(v);
     if (!rec) return null;
     targets.delete(v);
@@ -69,8 +69,8 @@ export function removeTarget(vanityOrId) {
     return rec;
 }
 
-export function toggleTarget(vanityOrId) {
-    const v = normalizeVanity(vanityOrId);
+export function toggleTarget(x) {
+    const v = normalizeVanity(x);
     const rec = targets.get(v);
     if (!rec) return null;
     rec.status = rec.status === 'MONITORING' ? 'PAUSED' : 'MONITORING';

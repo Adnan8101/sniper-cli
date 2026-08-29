@@ -1,14 +1,20 @@
+#!/usr/bin/env node
 import config from './config.mjs';
 import { log, colors as C } from './logger.mjs';
 import { pool } from './h2pool.mjs';
 import { connectDB } from './store.mjs';
-import { hydrateFromDb, targets } from './targets.mjs';
+import { hydrateFromDb, targets, addTarget, normalizeVanity } from './targets.mjs';
 import { refreshMfaToken, getMfaStatus } from './mfa.mjs';
 import { connectGateway, disconnectGateway } from './gateway.mjs';
+import { snipeLoop } from './claim.mjs';
 import { startApiServer } from './server.mjs';
 import { startCli } from './cli.mjs';
 
 process.title = 'sniper';
+
+const varg = process.argv[2] && !process.argv[2].startsWith('-')
+    ? normalizeVanity(process.argv[2])
+    : null;
 
 const MFA_BASE_INTERVAL_MS = 250_000;
 const MFA_MAX_INTERVAL_MS = 30 * 60_000;
@@ -36,12 +42,12 @@ function scheduleMfaRefresh(delay = MFA_BASE_INTERVAL_MS) {
 }
 
 function preflight() {
-    const problems = [];
-    if (!config.discordToken) problems.push('discordToken is empty in config.json -- nothing can authenticate');
-    if (!config.guildId) problems.push('guildId is empty in config.json -- there is no guild to claim vanities onto');
-    if (!config.password) problems.push('password is empty in config.json -- an MFA challenge could not be solved');
-    for (const p of problems) log.warn('preflight: ' + p);
-    return problems.length === 0;
+    const probs = [];
+    if (!config.discordToken) probs.push('discordToken is empty in config.json -- nothing can authenticate');
+    if (!config.guildId) probs.push('guildId is empty in config.json -- there is no guild to claim vanities onto');
+    if (!config.password) probs.push('password is empty in config.json -- an MFA challenge could not be solved');
+    for (const p of probs) log.warn('preflight: ' + p);
+    return probs.length === 0;
 }
 
 async function main() {
@@ -71,9 +77,46 @@ async function main() {
 
     log.info(C.green + C.bold + 'Sniper armed.' + C.reset);
 
+    if (varg) {
+        await runVanityLoop(varg);
+        return;
+    }
+
     if (process.stdin.isTTY && !process.env.SNIPER_NO_CLI) {
         startCli();
     }
+}
+
+async function runVanityLoop(vanity) {
+    try { addTarget({ vanity }); } catch { }
+
+    log.info(C.magenta + C.bold + 'Locked onto "' + vanity + '" -- firing continuously until claimed.' + C.reset);
+
+    let att = 0;
+    const stTimer = setInterval(() => {
+        log.info(C.gray + att + ' attempt(s) so far, still trying "' + vanity + '"...' + C.reset);
+    }, 5000);
+    stTimer.unref();
+
+    const res = await snipeLoop(vanity, config.guildId, {
+        onAttempt: (r, n) => {
+            att = n;
+            if (!r.success && r.error && r.error !== 'rate_limited') {
+                log.debug('attempt ' + n + ' -> ' + r.error);
+            }
+        }
+    });
+    clearInterval(stTimer);
+
+    if (res.success) {
+        log.info(C.green + C.bold + '*** CLAIMED ' + res.vanity + ' *** after ' +
+            res.attempts + ' attempt(s) in ' + res.loopMs + 'ms' + C.reset);
+    } else {
+        log.error('Gave up on "' + vanity + '" after ' + res.attempts +
+            ' attempt(s): ' + (res.error || 'unknown'));
+    }
+
+    shutdown('DONE');
 }
 
 let shuttingDown = false;
