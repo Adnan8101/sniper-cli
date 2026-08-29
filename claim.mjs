@@ -87,28 +87,33 @@ export function fireSync(rec, detectNs, source = 'manual') {
     return settle(rec, promises, conns, { detectToWireMs, dispatchMs, source, tFire });
 }
 
-async function settle(rec, promises, conns, timing) {
-    let winner = null;
-    let lastErr = null;
+function settle(rec, promises, conns, timing) {
+    return new Promise((resolve) => {
+        let pending = promises.length;
+        let lastErr = null;
+        let done = false;
 
-    const results = await Promise.allSettled(promises);
-    for (const r of results) {
-        if (r.status === 'fulfilled') {
-            if (!winner || r.value.totalMs < winner.totalMs) winner = r.value;
-        } else {
-            lastErr = r.reason;
+        function fail() {
+            if (done) return;
+            done = true;
+            const msg = lastErr ? (lastErr.message || String(lastErr)) : 'all salvo streams failed';
+            log.error('Claim ' + rec.vanity + ' failed: ' + msg);
+            const out = { success: false, vanity: rec.vanity, error: msg, ...timingOut(timing) };
+            recordSnipe('SNIPE_ERROR', rec.vanity, 'FAILED', { error: msg }, out.elapsedMs);
+            resolve(out);
         }
-    }
 
-    if (!winner) {
-        const msg = lastErr ? (lastErr.message || String(lastErr)) : 'all salvo streams failed';
-        log.error('Claim ' + rec.vanity + ' failed: ' + msg);
-        const out = { success: false, vanity: rec.vanity, error: msg, ...timingOut(timing) };
-        recordSnipe('SNIPE_ERROR', rec.vanity, 'FAILED', { error: msg }, out.elapsedMs);
-        return out;
-    }
-
-    return interpret(rec, winner, timing, conns.length);
+        for (const p of promises) {
+            p.then((v) => {
+                if (done) return;
+                done = true;
+                resolve(interpret(rec, v, timing, conns.length));
+            }, (e) => {
+                lastErr = e;
+                if (--pending === 0) fail();
+            });
+        }
+    });
 }
 
 function timingOut(t) {
